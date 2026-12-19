@@ -1,6 +1,9 @@
 use super::draw::{draw, params};
-use super::layout::{first_undrawable, is_thai, nums, shaped_arabic, thai_error};
-use super::types::{Added, AddedImage, AddedText, CHAR_SPACING_LIMIT, Family, MarkerScan, TAG};
+use super::layout::{
+    CjkFlavor, cjk_error, cjk_flavor, first_undrawable, is_cjk, is_hangul, is_kana, is_thai, japanese_error, korean_error, nums, shaped_arabic,
+    thai_error,
+};
+use super::types::{Added, AddedImage, AddedText, CHAR_SPACING_LIMIT, ChineseForm, Family, MarkerScan, TAG};
 use super::{Content, Dict, Document, EditError, GlyphError, MarkKind, ObjRef, Object, Stream, align_from, check, contents, page_list, place_tagged};
 
 fn parse(doc: &Document, d: &Dict) -> Option<Content> {
@@ -33,6 +36,8 @@ fn parse(doc: &Document, d: &Dict) -> Option<Content> {
                 aligns: crate::paragraph_align::tidy(aligns, align),
                 // Items written before character spacing have none.
                 char_spacing: d.get(b"CharSpacing").and_then(Object::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0),
+                // Items written before the choice have Simplified forms.
+                chinese: if d.name(b"Chinese") == Some(b"Hant") { ChineseForm::Traditional } else { ChineseForm::Simplified },
             }))
         }
         b"Image" => {
@@ -143,6 +148,42 @@ fn validate(c: &Content) -> Result<(), EditError> {
             }
             if t.text.chars().any(is_thai) && pdfcraft_fonts::document_thai_font().is_none() {
                 return Err(thai_error(GlyphError::NoFont, &t.text));
+            }
+            let flavor = cjk_flavor(&t.text);
+            let serif = t.family == Family::Times;
+            match flavor {
+                CjkFlavor::Chinese if t.text.chars().any(is_cjk) => {
+                    let traditional = t.chinese == ChineseForm::Traditional;
+                    let have = if traditional {
+                        pdfcraft_fonts::document_traditional_chinese_font().is_some() || pdfcraft_fonts::document_chinese_font().is_some()
+                    } else {
+                        pdfcraft_fonts::document_chinese_font().is_some()
+                    };
+                    if !have {
+                        return Err(cjk_error(GlyphError::NoFont, &t.text));
+                    }
+                    let drawn = |c: char| if traditional { pdfcraft_fonts::hant_has(c) } else { pdfcraft_fonts::cjk_has(c) };
+                    if let Some(c) = t.text.chars().find(|c| is_cjk(*c) && !drawn(*c)) {
+                        return Err(cjk_error(GlyphError::Missing, &c.to_string()));
+                    }
+                }
+                CjkFlavor::Japanese => {
+                    if pdfcraft_fonts::document_japanese_font_for_style(serif, t.bold).is_none() {
+                        return Err(japanese_error(GlyphError::NoFont, &t.text));
+                    }
+                    if let Some(c) = t.text.chars().find(|c| (is_kana(*c) || is_cjk(*c)) && !pdfcraft_fonts::japanese_has(serif, t.bold, *c)) {
+                        return Err(japanese_error(GlyphError::Missing, &c.to_string()));
+                    }
+                }
+                CjkFlavor::Korean => {
+                    if pdfcraft_fonts::document_korean_font().is_none() {
+                        return Err(korean_error(GlyphError::NoFont, &t.text));
+                    }
+                    if let Some(c) = t.text.chars().find(|c| is_hangul(*c) && !pdfcraft_fonts::korean_has(*c)) {
+                        return Err(korean_error(GlyphError::Missing, &c.to_string()));
+                    }
+                }
+                _ => {}
             }
             // Without the Arabic face, `draw` decides for the Arabic letters themselves (#403): a new
             // item is refused with what's missing, and one that already holds Arabic stays movable.
@@ -288,12 +329,15 @@ pub fn isolate_content(doc: &mut Document, page: usize, index: usize) -> Result<
     Ok(())
 }
 
-/// The Type 3 fonts an Arabic item's stream shows text with. Each item has its own (`draw_shaped`
+/// The Type 3 fonts a shaped item's stream shows text with. Each item has its own (`draw_shaped`
 /// names them so), so they go when the item is replaced or deleted.
 fn own_fonts(doc: &Document, obj: ObjRef) -> Vec<Vec<u8>> {
     let Object::Stream(s) = &*doc.get(obj) else { return Vec::new() };
-    let Ok(data) = s.decoded() else { return Vec::new() };
-    data.split(u8::is_ascii_whitespace).filter_map(|w| w.strip_prefix(b"/")).filter(|w| w.starts_with(b"PCAr")).map(<[u8]>::to_vec).collect()
+    let Ok(data) = s.decoded_within(pdfcraft_cos::MAX_PAGE_DECODED) else { return Vec::new() };
+    // Each name once: a stream that repeats a name is not copied out once per use.
+    let names: std::collections::BTreeSet<&[u8]> =
+        data.split(u8::is_ascii_whitespace).filter_map(|w| w.strip_prefix(b"/")).filter(|w| w.starts_with(b"PCAr")).collect();
+    names.into_iter().map(<[u8]>::to_vec).collect()
 }
 
 fn drop_fonts(doc: &Document, res: &mut Dict, names: &[Vec<u8>]) {

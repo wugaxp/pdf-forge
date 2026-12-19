@@ -67,8 +67,9 @@ pub struct Parsed {
     /// Bytes that could not be read as operands or operators.
     pub skipped: usize,
     /// Inline images the renderer's tokenizer reads no image for (it stops, or finds no `EI` it
-    /// accepts). Their end here is a guess, so the operators after them may not be the ones the
-    /// page draws.
+    /// accepts), so their end here is a guess and the operators after them may not be the ones
+    /// the page draws; and images it reads whose parameters this parser can't, which are missing
+    /// from `ops` although the page draws them.
     pub ambiguous_images: usize,
     /// For [`Pieces::parse`]: per piece, whether a comment runs into it from the piece before
     /// and whether one runs out of it into the next. Only boundaries are recorded, so the size
@@ -86,6 +87,19 @@ fn is_delim(b: u8) -> bool {
 
 /// Longest unreadable number token retried from its next byte. Real numbers are far shorter.
 const MAX_RETRIED_TOKEN: usize = 64;
+
+/// Bytes that failed operands (an unterminated array or dictionary, say) and failed inline-image
+/// parameters may read, per byte of the stream and at least, before the parser stops retrying
+/// them from their next byte. A failed operand can read to the end of the stream, and retrying it
+/// from each byte reads that rest again every time: `[[[[…` would take time quadratic in its
+/// length. Past the allowance, a failed operand is skipped whole, as far as it read.
+const RESCAN_PER_BYTE: usize = 8;
+const MIN_RESCAN: usize = 1 << 20;
+
+/// Operands kept for the next operator. No operator takes more than a few dozen; the oldest of a
+/// longer run are dropped (and counted in [`Parsed::skipped`]), so a stream of operands with no
+/// operator does not hold all of them at once.
+const MAX_OPERANDS: usize = 1024;
 
 /// Parse a (decoded) content stream.
 pub fn parse(data: &[u8]) -> Parsed {
@@ -111,12 +125,17 @@ pub struct Ops<'a> {
     data: &'a [u8],
     lx: Lexer<'a>,
     operands: Vec<Object>,
+    /// The source bytes of each held operand, so dropping one counts its bytes in `skipped`.
+    operand_bytes: Vec<usize>,
     start: Option<usize>,
     skipped: usize,
     ambiguous_images: usize,
     ends: &'a [usize],
     boundary: usize,
     comment_edges: Vec<(bool, bool)>,
+    /// What failed operands and inline-image parameters have read so far, against
+    /// [`RESCAN_PER_BYTE`].
+    rescanned: usize,
 }
 
 impl<'a> Ops<'a> {
@@ -125,12 +144,14 @@ impl<'a> Ops<'a> {
             data,
             lx: Lexer::new(data, 0),
             operands: Vec::new(),
+            operand_bytes: Vec::new(),
             start: None,
             skipped: 0,
             ambiguous_images: 0,
             ends,
             boundary: 0,
             comment_edges: vec![(false, false); ends.len()],
+            rescanned: 0,
         }
     }
 
@@ -139,8 +160,8 @@ impl<'a> Ops<'a> {
         self.skipped
     }
 
-    /// Inline images read so far whose end is this parser's guess (as in
-    /// [`Parsed::ambiguous_images`]).
+    /// Inline images read so far that are ambiguous (as in [`Parsed::ambiguous_images`]): either
+    /// their end is this parser's guess, or the renderer reads them and this parser cannot.
     pub fn ambiguous_images(&self) -> usize {
         self.ambiguous_images
     }
@@ -150,9 +171,15 @@ impl Iterator for Ops<'_> {
     type Item = Op;
 
     fn next(&mut self) -> Option<Op> {
-        let Ops { data, lx, operands, start, skipped, ambiguous_images, ends, boundary, comment_edges: edges } = self;
+        let Ops { data, lx, operands, operand_bytes, start, skipped, ambiguous_images, ends, boundary, comment_edges: edges, rescanned } = self;
         let (data, ends): (&[u8], &[usize]) = (data, ends);
+        let rescan_limit = data.len().saturating_mul(RESCAN_PER_BYTE).max(MIN_RESCAN);
         loop {
+            if operands.len() >= 2 * MAX_OPERANDS {
+                let dropped = operands.len() - MAX_OPERANDS;
+                operands.drain(..dropped);
+                *skipped += operand_bytes.drain(..dropped).sum::<usize>();
+            }
             let trivia = lx.pos;
             lx.skip_ws();
             // Only the whitespace the lexer skips here holds top-level comments: a `%` inside a
@@ -162,7 +189,7 @@ impl Iterator for Ops<'_> {
             }
             let Some(&b) = data.get(lx.pos) else {
                 // Operands left without an operator.
-                *skipped += operands.len();
+                *skipped += operand_bytes.drain(..).sum::<usize>();
                 operands.clear();
                 return None;
             };
@@ -173,6 +200,7 @@ impl Iterator for Ops<'_> {
                     Ok(o) => {
                         start.get_or_insert(at);
                         operands.push(o);
+                        operand_bytes.push(lx.pos - at);
                     }
                     Err(_) if b == b'(' => {
                         // An unterminated string runs to the end of the stream.
@@ -183,10 +211,12 @@ impl Iterator for Ops<'_> {
                         let read = lx.pos.saturating_sub(at);
                         #[cfg(test)]
                         tests::RESCANNED.with(|c| c.set(c.get() + read));
+                        *rescanned = rescanned.saturating_add(read);
                         let number = matches!(b, b'+' | b'-' | b'.') || b.is_ascii_digit();
-                        if number && read > MAX_RETRIED_TOKEN {
+                        if read > 0 && ((number && read > MAX_RETRIED_TOKEN) || *rescanned > rescan_limit) {
                             // A long unreadable number is skipped whole: retrying from each of its
-                            // bytes would read the rest of it again every time.
+                            // bytes would read the rest of it again every time. So is any failed
+                            // operand once retries have read more than the stream allows.
                             *skipped += read;
                         } else {
                             // Skip the offending byte and carry on.
@@ -213,21 +243,28 @@ impl Iterator for Ops<'_> {
                 b"true" => {
                     start.get_or_insert(at);
                     operands.push(Object::Bool(true));
+                    operand_bytes.push(lx.pos - at);
                 }
                 b"false" => {
                     start.get_or_insert(at);
                     operands.push(Object::Bool(false));
+                    operand_bytes.push(lx.pos - at);
                 }
                 b"null" => {
                     start.get_or_insert(at);
                     operands.push(Object::Null);
+                    operand_bytes.push(lx.pos - at);
                 }
                 b"BI" => {
-                    let image = inline_image(data, at, lx.pos);
+                    let image = inline_image(data, at, lx.pos, *rescanned > rescan_limit);
+                    #[cfg(test)]
+                    tests::RESCANNED.with(|c| c.set(c.get() + image.rescanned));
+                    *rescanned = rescanned.saturating_add(image.rescanned);
                     *ambiguous_images += usize::from(image.ambiguous);
                     let end = image.end;
                     lx.pos = end;
                     operands.clear();
+                    operand_bytes.clear();
                     match image.image {
                         Some((dict, img)) => {
                             return Some(Op {
@@ -245,6 +282,7 @@ impl Iterator for Ops<'_> {
                 }
                 _ => {
                     let s = start.take().unwrap_or(at);
+                    operand_bytes.clear();
                     return Some(Op { op: kw.to_vec(), operands: std::mem::take(operands), inline: None, span: s..lx.pos });
                 }
             }
@@ -291,8 +329,11 @@ struct Inline {
     image: Option<(Dict, Vec<u8>)>,
     /// The position after its `EI` (or the end of the stream).
     end: usize,
-    /// The renderer's tokenizer reads no image here, so `end` is this parser's guess.
+    /// The renderer's tokenizer reads no image here, so `end` is this parser's guess; or it reads
+    /// one whose parameters this parser can't, so `image` is `None` for an image the page draws.
     ambiguous: bool,
+    /// How far unreadable parameters were read: the parser may read that part again.
+    rescanned: usize,
 }
 
 /// Read the inline image whose `BI` keyword starts at `bi` (its parameters start at `pos`).
@@ -303,11 +344,16 @@ struct Inline {
 /// the renderer's tokenizer (hayro-syntax) rather than worked out here by another rule. Only
 /// when that tokenizer reads no image does this parser fall back to its own rules, and the
 /// image is marked ambiguous.
-fn inline_image(data: &[u8], bi: usize, pos: usize) -> Inline {
+///
+/// `exhausted`: failed reads have used up the parser's allowance ([`RESCAN_PER_BYTE`]). Then
+/// unreadable parameters end the image where reading them failed, not at an earlier `EI` from
+/// which the rest would be read again.
+fn inline_image(data: &[u8], bi: usize, pos: usize, exhausted: bool) -> Inline {
     let mut lx = Lexer::new(data, pos);
     let mut dict = Dict::new();
     let mut readable = true;
     let mut stop = pos;
+    let mut rescanned = 0;
     loop {
         lx.skip_ws();
         if lx.eat_keyword(b"ID") {
@@ -321,10 +367,15 @@ fn inline_image(data: &[u8], bi: usize, pos: usize) -> Inline {
         let Some((k, v)) = entry else {
             // A stream that ends inside the parameters is cut short, not unreadable: keep what was read.
             if at >= data.len() {
-                return Inline { image: Some((dict, Vec::new())), end: data.len(), ambiguous: false };
+                return Inline { image: Some((dict, Vec::new())), end: data.len(), ambiguous: false, rescanned: 0 };
+            }
+            let read = lx.pos.saturating_sub(at);
+            if exhausted {
+                return Inline { image: None, end: lx.pos.max(at + 1).min(data.len()), ambiguous: true, rescanned: read };
             }
             readable = false;
             stop = at;
+            rescanned = read;
             break;
         };
         dict.set(k, v);
@@ -339,11 +390,13 @@ fn inline_image(data: &[u8], bi: usize, pos: usize) -> Inline {
         {
             samples = rest;
         }
-        return Inline { image: readable.then(|| (dict, samples.to_vec())), end, ambiguous: false };
+        // The renderer draws an image whose parameters this parser can't read: it is not
+        // represented here, so a redaction can't inspect or remove it and must not trust the page.
+        return Inline { image: readable.then(|| (dict, samples.to_vec())), end, ambiguous: !readable, rescanned };
     }
     if !readable {
         // Without an `EI` after it, the image runs to the end of the stream.
-        return Inline { image: None, end: end_of_image(data, stop, b"").map_or(data.len(), |(_, end)| end), ambiguous: true };
+        return Inline { image: None, end: end_of_image(data, stop, b"").map_or(data.len(), |(_, end)| end), ambiguous: true, rescanned };
     }
     // One whitespace byte separates ID from the data.
     let begin = (lx.pos + 1).min(data.len());
@@ -354,7 +407,7 @@ fn inline_image(data: &[u8], bi: usize, pos: usize) -> Inline {
         Some((end_data, end)) => (data.get(begin..end_data).unwrap_or_default().to_vec(), end),
         None => (data.get(begin..).unwrap_or_default().to_vec(), data.len()),
     };
-    Inline { image: Some((dict, image)), end, ambiguous: true }
+    Inline { image: Some((dict, image)), end, ambiguous: true, rescanned }
 }
 
 /// Where the renderer's tokenizer ends the inline image whose `BI` starts at `bi`: the start and
@@ -603,6 +656,17 @@ impl Pieces {
     /// Parse the pieces as one stream.
     pub fn parse(&self) -> Parsed {
         parse_pieces(&self.data, &self.ends)
+    }
+
+    /// [`Pieces::parse`] that gives up (`None`) as soon as the stream holds more than `max_ops`
+    /// operators, instead of building every one of them first.
+    pub fn parse_limited(&self, max_ops: usize) -> Option<Parsed> {
+        let mut reader = Ops::new(&self.data, &self.ends);
+        let ops: Vec<Op> = reader.by_ref().take(max_ops.saturating_add(1)).collect();
+        if ops.len() > max_ops {
+            return None;
+        }
+        Some(Parsed { ops, skipped: reader.skipped, ambiguous_images: reader.ambiguous_images, comment_edges: reader.comment_edges })
     }
 
     /// Per piece, from `parsed` (this piece set's [`Pieces::parse`]): whether a comment runs

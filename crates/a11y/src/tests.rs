@@ -336,6 +336,21 @@ fn structure_doc(objects: &[String]) -> Document {
 }
 
 #[test]
+fn many_tags_naming_one_large_string_share_the_listing_text_allowance() {
+    let elements = 100;
+    let kids = (0..elements).map(|i| format!("{} 0 R", 5 + i)).collect::<Vec<_>>().join(" ");
+    let mut objects = vec![format!("<< /S /Document /K [{kids}] >>"), format!("({})", "a".repeat(512 << 10))];
+    objects.extend((0..elements).map(|_| "<< /S /Figure /Alt 4 0 R >>".to_string()));
+    let doc = structure_doc(&objects);
+    let listed = tags(&doc);
+    assert_eq!(listed.len(), elements + 1);
+    let kept: usize = listed.iter().filter_map(|t| t.alt.as_ref()).map(String::len).sum();
+    assert!(kept > 0 && kept <= crate::alt::MAX_LISTED_TEXT, "{kept}");
+    let kept: usize = figures(&doc).iter().filter_map(|f| f.alt.as_ref()).map(String::len).sum();
+    assert!(kept > 0 && kept <= crate::alt::MAX_LISTED_TEXT, "{kept}");
+}
+
+#[test]
 fn reachable_tag_properties_round_trip_and_reject_unrelated_objects() {
     let mut doc =
         structure_doc(&["<< /S /Document /K [4 0 R] >>".into(), "<< /S /Figure /T (Old) /Alt (A chart) >>".into(), "<< /S /Figure >>".into()]);
@@ -1319,6 +1334,24 @@ fn q_inside_a_text_object_restores_the_text_matrices() {
 }
 
 #[test]
+fn headings_naming_one_large_string_stop_decoding_it_at_the_allowance() {
+    let count = 100;
+    let kids = (0..count).map(|i| format!("{} 0 R", 8 + i)).collect::<Vec<_>>().join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 5 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_string(),
+        stream("BT ET"),
+        "<< /Type /StructTreeRoot /K 6 0 R >>".to_string(),
+        format!("<< /S /Document /P 5 0 R /K [{kids}] >>"),
+        format!("({})", "a".repeat(512 << 10)),
+    ];
+    objects.extend((0..count).map(|_| "<< /S /H1 /P 6 0 R /Pg 3 0 R /ActualText 7 0 R >>".to_string()));
+    let found = headings(&pdf(&objects, ""));
+    assert!(!found.is_empty() && found.len() < count, "{}", found.len());
+}
+
+#[test]
 fn an_untagged_document_has_no_headings() {
     let mut objs = headings_doc();
     objs[0] = "<< /Type /Catalog /Pages 2 0 R >>".into();
@@ -1503,4 +1536,116 @@ fn marking_a_tag_artifact_refuses_content_past_the_decode_budget() {
     doc.update_dict(ObjRef::new(3, 0), |p| p.set(b"Contents".to_vec(), contents.clone())).unwrap();
     assert_eq!(mark_tag_artifact(&mut doc, ObjRef::new(7, 0)), Err(ArtifactError::TooLarge));
     assert_eq!(doc.get(ObjRef::new(3, 0)).as_dict().unwrap().get(b"Contents"), Some(&contents), "the page keeps its content");
+}
+
+#[test]
+fn autotag_form_fields_tags_widgets_of_a_shared_annots_array_once() {
+    let mut doc = pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots 7 0 R >>".into(),
+            "<< /Length 0 >>\nstream\n\nendstream".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 60 120 80] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots 7 0 R >>".into(),
+            "[5 0 R 5 0 R]".into(),
+        ],
+        "",
+    );
+    assert_eq!(tag_form_fields(&mut doc).unwrap(), 1);
+}
+
+#[test]
+fn checker_reports_each_untagged_annotation_without_copying_shared_dictionaries() {
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 4 0 R 5 0 R] >>".into(),
+            "<< /Type /Annot /Subtype /Text /Rect [20 60 120 80] >>".into(),
+            "<< /Type /Annot /Subtype /Popup /Rect [20 60 120 80] >>".into(),
+        ],
+        "",
+    );
+    let pages = pdfcraft_model::pages(&doc);
+    let found = content::page_rule(&doc, Rule::TaggedAnnotations, &pages, &[0], &Default::default(), false);
+    assert_eq!(found.len(), 2, "the popup is skipped, each listed text annotation reported");
+}
+
+/// One structure element referenced under several generations is collected once: lookup goes by
+/// object number, so each alias would otherwise copy the element and its children again.
+#[test]
+fn a_structure_element_under_many_generations_is_collected_once() {
+    let aliases: String = (0..200).map(|g| format!(" 3 {g} R")).collect();
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /StructTreeRoot 2 0 R >>".into(),
+            format!("<< /Type /StructTreeRoot /K [{aliases}] >>"),
+            format!("<< /S /Figure /Alt (x) /K [{aliases}] >>"),
+        ],
+        "",
+    );
+    assert_eq!(crate::alt::elements(&doc).len(), 1);
+}
+
+/// One element named by two generations that both resolve is collected once. A damaged xref row
+/// makes the loader accept the object header's generation too, so `3 0 R` and `3 1 R` name the
+/// same element, and each alias would otherwise copy it and its children again.
+#[test]
+fn two_accepted_generations_of_one_element_collect_it_once() {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, (generation, body)) in [
+        (0, "<< /Type /Catalog /StructTreeRoot 2 0 R >>"),
+        (0, "<< /Type /StructTreeRoot /K [3 0 R 3 1 R] >>"),
+        // The header generation (1) disagrees with its xref row (0) below: both resolve.
+        (1, "<< /S /Figure /Alt (x) /K [3 0 R 3 1 R] >>"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} {generation} obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer << /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    let doc = Document::open(Arc::new(out)).unwrap();
+    assert_eq!(crate::alt::elements(&doc).len(), 1, "each accepted generation is one collection");
+}
+
+/// A stale-generation alias listed before the reference that resolves does not hide the element
+/// its number names: a reference that names nothing marks nothing, so the element is still
+/// collected once by the reference that names it.
+#[test]
+fn a_stale_generation_alias_does_not_hide_the_element_its_number_names() {
+    let doc = pdf(
+        &[
+            "<< /Type /Catalog /StructTreeRoot 2 0 R >>".into(),
+            "<< /Type /StructTreeRoot /K [3 2 R 3 0 R] >>".into(),
+            "<< /S /Figure /Alt (x) /K [3 2 R 3 0 R] >>".into(),
+        ],
+        "",
+    );
+    assert_eq!(crate::alt::elements(&doc).len(), 1, "the stale alias hides nothing");
+}
+
+#[test]
+fn autotag_text_refuses_pages_that_share_content_past_the_total_operator_allowance() {
+    // Each page is just under the per-page limit; sharing one stream makes the total 21 times it.
+    let content = format!("BT (a) Tj ET {}", "q Q ".repeat(49_990));
+    let pages = 21;
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + i)).collect();
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{}] /Count {pages} /MediaBox [0 0 200 200] >>", kids.join(" ")),
+        stream(&content),
+    ];
+    bodies.extend((0..pages).map(|_| "<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_string()));
+    let mut doc = pdf(&bodies, "");
+    let Err(AutoTagError::Unsupported { reason, .. }) = autotag_text(&mut doc) else { panic!("expected a refusal") };
+    assert!(reason.contains("too much content"), "{reason}");
 }

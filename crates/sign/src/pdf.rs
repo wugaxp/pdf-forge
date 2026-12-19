@@ -32,7 +32,7 @@ mod validate;
 #[cfg(test)]
 use changes::only_grew;
 #[cfg(test)]
-use listing::{DISCOVERY_CACHE_LIMIT, is_document_timestamp};
+use listing::{DISCOVERY_CACHE_LIMIT, REVISION_CACHE_BUDGET, fingerprint, is_document_timestamp};
 pub use listing::{DigestCache, list, list_cached};
 pub(crate) use signing::fmt;
 pub use signing::{Appearance, AppearanceLabels, SignOptions, display_date, sign, sign_with_timestamp, timestamp_document};
@@ -40,7 +40,7 @@ pub use types::{Detail, Fill, Modification, Status, TrustStore, WORDINGS, Words,
 pub(crate) use validate::signature_contents;
 pub use validate::validate;
 #[cfg(test)]
-use validate::{DssEvidence, MAX_DSS_BYTES, MAX_DSS_ENTRIES};
+use validate::{DssEvidence, MAX_DSS_BYTES, MAX_DSS_ENTRIES, signed_certification};
 
 #[cfg(test)]
 #[path = "pdf_discovery_tests.rs"]

@@ -102,6 +102,9 @@ impl Session {
         if format == DataFormat::Xdp && !xfa {
             return Err(EditError::Invalid("XDP holds XFA form data; this document is not an XFA form (use .xml, .csv or .txt)".into()));
         }
+        // Comments and form data, the XFA datasets whole, are the document's content copied out
+        // of it (Table 22, bit 5), as the text exports are.
+        doc.check_copying()?;
         guard(|| match format {
             DataFormat::Xfdf => Ok(pdfcraft_xfdf::export_xfdf(&cos, comments, fields, &doc.name).into_bytes()),
             DataFormat::Fdf => pdfcraft_xfdf::export_fdf(&cos, comments, fields, &doc.name).map_err(|e| e.to_string()),
@@ -184,7 +187,13 @@ impl Session {
                 Err(_) => return Vec::new(),
             },
         };
-        (0..doc.info.pages.len()).map(|i| pages.contains(&i) && pdfcraft_print::text_reads_up(&cos, i)).collect()
+        // The page tree is read once, and each page is looked up, not searched for, in `pages`.
+        let mut out = vec![false; doc.info.pages.len()];
+        let wanted: Vec<usize> = pages.iter().copied().filter(|&p| p < out.len()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        for (p, up) in wanted.iter().zip(pdfcraft_print::texts_read_up(&cos, &wanted)) {
+            out[*p] = up;
+        }
+        out
     }
 
     /// Combine whole files, in order, into new PDF bytes (one bookmark per file).

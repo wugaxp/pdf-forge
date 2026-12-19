@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::document::is_placeholder_title;
 use super::edit::{EditCtx, check_permission, run_edit};
 use super::*;
+use crate::session::editing::certification_allows;
 use pdfcraft_render::{Layer, LayerOp, OpenError, ReadingColors};
 
 /// A minimal `n`-page document; page `i` shows "Page i+1".
@@ -70,6 +71,21 @@ fn session_with(n: usize) -> (Session, DocId) {
     let mut s = Session::new().with_clock(|| 1_700_000_000);
     let id = s.open("fixture.pdf", None, Arc::new(fixture(n)), None).expect("opens");
     (s, id)
+}
+
+#[test]
+fn docmdp_levels_bound_the_edits_they_allow() {
+    let fill = Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("4".into()) };
+    let rotate = Edit::RotatePages { pages: vec![0], degrees: 90 };
+    let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+    let annotate =
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Test".into() });
+    assert!(!certification_allows(&fill, 1), "P=1 permits no edit");
+    assert!(certification_allows(&fill, 2), "P=2 permits form filling");
+    assert!(!certification_allows(&rotate, 2), "P=2 does not permit page changes");
+    assert!(!certification_allows(&annotate, 2), "P=2 does not permit annotations");
+    assert!(certification_allows(&annotate, 3), "P=3 permits annotations");
+    assert!(!certification_allows(&rotate, 3), "P=3 still does not permit page changes");
 }
 
 #[test]
@@ -825,16 +841,16 @@ fn metadata_edits_and_history_reuse_the_render_pool() {
 }
 
 #[test]
-fn field_and_comment_edits_still_rebuild_the_render_pool() {
+fn field_and_comment_edits_keep_the_render_pool_warm() {
     let mut s = Session::new().with_clock(|| 1_700_000_000);
     let id = s.open("form.pdf", None, Arc::new(scripted_form()), None).unwrap();
     let _ = shown(&s, id, 0);
     assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1);
 
     s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("4".into()) }).unwrap();
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 0);
+    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1, "the pool keeps its counters");
     let _ = shown(&s, id, 0);
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1);
+    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 2, "and renders the edited page once");
 
     let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
     s.apply(
@@ -842,7 +858,7 @@ fn field_and_comment_edits_still_rebuild_the_render_pool() {
         Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Test".into() }),
     )
     .unwrap();
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 0);
+    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 2);
 }
 
 #[test]
@@ -1647,9 +1663,26 @@ fn copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner() {
     assert_eq!(s.compare_report(oid, id).map(|_| ()), refused());
     assert!(s.compare(oid, oid).is_ok());
     assert_eq!(s.mark_differences(id, oid).map(|_| ()), refused());
+    // The comment summary copies comment text out like the exports do.
+    assert_eq!(s.summarize_comments(id, SummarySort::Page).map(|_| ()), refused());
     // Unencrypted documents allow everything.
     let (s, plain) = session_with(1);
     assert!(s.get(plain).unwrap().check_copying().is_ok() && extracting.iter().all(|c| enabled(&s, plain, c)));
+}
+
+/// The renderer can open an encrypted file the editing parser rejects. Its permission bits are
+/// then unknown, which is not the same as none: copying and printing stay refused.
+#[test]
+fn an_encrypted_document_without_an_editor_allows_neither_copying_nor_printing() {
+    let mut s = Session::new();
+    let id = s.open("r.pdf", None, protected("", "owner", -1 ^ 0b1_0000), None).unwrap();
+    s.doc_mut(id).unwrap().editor = None;
+    let d = s.get(id).unwrap();
+    assert!(d.info.encrypted && d.permissions().is_none());
+    assert!(!d.allows_copying() && !d.allows_printing());
+    let (mut s, plain) = session_with(1);
+    s.doc_mut(plain).unwrap().editor = None;
+    assert!(s.get(plain).unwrap().allows_copying(), "an unencrypted document is not restricted");
 }
 
 /// Table 22, bit 3 (#2669): a document that forbids printing disables Print up front instead
@@ -3145,6 +3178,26 @@ fn redaction_marks_apply_for_good_and_undo() {
     assert!(matches!(s.apply(id, Edit::ApplyRedactions { pages: None }), Err(EditError::Redact(_))));
 }
 
+/// Saving a redaction full rewrite drops the snapshots from before it: Undo + Save must not
+/// append the removed content as a later revision.
+#[test]
+fn saving_a_redaction_drops_undo_that_could_restore_it() {
+    let (mut s, id) = session_with(1);
+    let shape =
+        Shape::Redact { quads: vec![pdfcraft_annot::rect_quad([80.0, 140.0, 100.0, 180.0])], overlay: String::new(), look: Default::default() };
+    s.apply(
+        id,
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() }),
+    )
+    .unwrap();
+    s.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
+    let saved = s.save_bytes(id).unwrap();
+    s.mark_saved(id, saved.clone(), None).unwrap();
+    assert!(matches!(s.undo(id), Err(EditError::NothingToUndo)), "undo after a saved redaction must be gone");
+    let again = s.save_bytes(id).unwrap();
+    assert!(!again.windows(8).any(|w| w == b"(Page 1)"), "the redacted text came back after save + undo");
+}
+
 /// What [`mark_with_reply`] writes that must not reach a file once the mark is removed.
 const MARK_TRACES: [&str; 5] = ["/Redact", "MARKED OVERLAY", "Mark Author", "REPLY TO THE MARK", "Replier"];
 
@@ -3504,6 +3557,57 @@ fn update_previews_on_the_page_without_the_marks_it_replaces() {
     assert!(unmarked.render_page(9, 1.0).is_err(), "no page 10");
     let doc = s.get(id).unwrap();
     assert_eq!((doc.edit_generation(), doc.dirty, doc.can_undo()), (generation, dirty, Some("Add watermark")), "the document is unchanged");
+}
+
+/// Update prepares one read-only copy without the replaced marks; rendering failures stay local
+/// to their page, and the copy keeps the other marks and page content intact.
+#[test]
+fn update_preview_removes_only_the_selected_mark_and_isolates_render_failures() {
+    let (mut s, id) = session_with(2);
+    s.apply(
+        id,
+        Edit::AddBackground { pages: vec![0], settings: Background { color: [1.0, 1.0, 0.0], ..Background::default() }, replace: false, file: None },
+    )
+    .unwrap();
+    s.apply(
+        id,
+        Edit::AddWatermark {
+            pages: vec![0],
+            settings: Watermark { text: "SECRET".into(), color: [1.0, 0.0, 0.0], opacity: 1.0, ..Watermark::default() },
+            file: None,
+            replace: false,
+        },
+    )
+    .unwrap();
+    let doc = s.get(id).unwrap();
+    let (generation, dirty) = (doc.edit_generation(), doc.dirty);
+    let without_background = doc.without_marks(MarkKind::Background).unwrap().expect("a background is present");
+    let renderer = without_background.renderer();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    renderer.set_queue(vec![pdfcraft_render::RenderRequest { page: 99, scale: 1.0, ..Default::default() }]);
+    let failed = loop {
+        if let Some(page) = renderer.try_recv() {
+            break page;
+        }
+        assert!(std::time::Instant::now() < deadline, "invalid page render did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(failed.error.is_some(), "page 100 fails on its own");
+    renderer.set_queue(vec![pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
+    let page = loop {
+        if let Some(page) = renderer.try_recv() {
+            break page;
+        }
+        assert!(std::time::Instant::now() < deadline, "page 1 did not render after page 100 failed");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(page.error.is_none(), "{:?}", page.error);
+    let pixel = |x: u32, y: u32| -> [u8; 3] { page.rgba[(((300 - y) * page.width + x) * 4) as usize..][..3].try_into().unwrap() };
+    assert_eq!(pixel(5, 5), [255, 255, 255], "the old background is removed");
+    assert!(page.rgba.as_chunks::<4>().0.iter().any(|[r, g, b, _]| *r > 200 && *g < 80 && *b < 80), "the watermark remains");
+    assert!(doc.without_marks(MarkKind::Watermark).unwrap().is_some(), "the other update copy is available");
+    assert!(doc.without_marks(MarkKind::HeaderFooter).unwrap().is_none(), "no header means no copy to prepare");
+    assert_eq!((doc.edit_generation(), doc.dirty, doc.can_undo()), (generation, dirty, Some("Add watermark")), "previewing changes nothing");
 }
 
 #[test]
@@ -4185,6 +4289,7 @@ fn pasted_added_content_keeps_its_style_and_picture() {
         align: TextAlign::Center,
         aligns: Vec::new(),
         char_spacing: 0.0,
+        chinese: ChineseForm::Simplified,
     };
     s.apply(id, Edit::AddText { page: 0, text: text.clone() }).unwrap();
     let copied = s.get(id).unwrap().added()[0].content.clone();
@@ -4707,6 +4812,57 @@ fn signing_saving_trusting_and_commenting_afterwards() {
     let before = s.get(id).unwrap().can_undo().map(str::to_owned);
     assert!(matches!(s.apply(id, Edit::Sanitize), Err(EditError::SignedRewrite(_))));
     assert!(!s.get(id).unwrap().dirty && s.get(id).unwrap().can_undo().map(str::to_owned) == before);
+}
+
+/// The most restrictive signed certification governs: a document can carry several, and the
+/// strictest one decides what may follow it.
+#[test]
+fn the_most_restrictive_signed_certification_governs() {
+    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
+    let digital_id = sign::pkcs12::open(&p12, "test").unwrap();
+    // After the test certificate's start date (2026-10-02).
+    let mut s = Session::new().with_clock(|| 1_800_000_000);
+    let id = s.open("fixture.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    let opts = |certify| SignOptions { page: 0, rect: Some([20.0, 20.0, 180.0, 60.0]), certify, ..SignOptions::default() };
+    // Two certifications: the first permits annotations, the second nothing at all.
+    let signed = s.sign(id, &digital_id, opts(Some(3))).unwrap();
+    s.mark_signed(id, signed, None).unwrap();
+    let signed = s.sign(id, &digital_id, opts(Some(1))).unwrap();
+    s.mark_signed(id, signed, None).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.signatures.iter().filter(|s| s.signed && s.certify.is_some()).count(), 2, "both certifications are listed");
+    // The strictest of the two stands, whichever order the list keeps them in.
+    for edit in [Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("4".into()) }, Edit::RotatePages { pages: vec![0], degrees: 90 }] {
+        assert!(matches!(s.apply(id, edit), Err(EditError::Certification(1, _))), "the strictest certification decides");
+    }
+}
+
+/// Signatures are read again on every refresh, whatever the list held before: `check_certification`
+/// reads it, and a refresh that skipped an empty list would leave a signature invisible for the
+/// rest of the session.
+#[test]
+fn every_refresh_reads_the_signatures_again() {
+    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
+    let digital_id = sign::pkcs12::open(&p12, "test").unwrap();
+    // After the test certificate's start date (2026-10-02).
+    let mut s = Session::new().with_clock(|| 1_800_000_000);
+    let id = s.open("fixture.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    let signed = s.sign(id, &digital_id, SignOptions { rect: Some([20.0, 20.0, 180.0, 60.0]), ..SignOptions::default() }).unwrap();
+    s.mark_signed(id, signed, None).unwrap();
+    assert_eq!(s.get(id).unwrap().signatures.iter().filter(|s| s.signed).count(), 1);
+    // A metadata, a comment and a content edit each read the list again, however empty it stands.
+    for edit in [
+        Edit::SetInfo { key: "Title".into(), value: "Kept".into() },
+        rect_comment(0, [80.0, 80.0, 120.0, 120.0]),
+        Edit::AddText { page: 0, text: AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..AddedText::default() } },
+    ] {
+        s.doc_mut(id).unwrap().signatures = Arc::new(Vec::new());
+        s.apply(id, edit).unwrap();
+        let doc = s.get(id).unwrap();
+        let signed: Vec<_> = doc.signatures.iter().filter(|s| s.signed).collect();
+        assert_eq!(signed.len(), 1, "the refresh reads the signatures again");
+        assert_ne!(signed[0].modification, sign::Modification::None, "and what it validates against");
+    }
 }
 
 #[test]
@@ -8115,6 +8271,7 @@ fn content_edit_keeps_pages_annotations_fields_and_links() {
         align: TextAlign::Left,
         aligns: Vec::new(),
         char_spacing: 0.0,
+        chinese: ChineseForm::Simplified,
     };
     session.apply(id, Edit::AddText { page: 1, text }).unwrap();
     let after = session.get(id).unwrap();
@@ -8156,6 +8313,7 @@ fn content_refresh_lists_match_the_storages_an_edit_touches() {
                 align: TextAlign::Left,
                 aligns: Vec::new(),
                 char_spacing: 0.0,
+                chinese: ChineseForm::Simplified,
             },
         },
         Edit::MoveObjects { page: 0, objects: vec![target(crate::ObjectKind::Added)], offset: [1.0, 0.0] },
@@ -10522,4 +10680,167 @@ fn imported_bookmarks_undo_in_one_step() {
     let err = s.apply(id, Edit::ImportBookmarks { parent: vec![4], index: 0, bookmarks, replace: false }).unwrap_err();
     assert!(err.to_string().contains("no bookmark"), "{err}");
     assert!(s.get(id).unwrap().info.outline.is_empty());
+}
+
+#[test]
+fn deleting_one_radio_widget_persists_and_undoes_the_group_state() {
+    let (mut session, id) = session_with(1);
+    for (x, export) in [(20.0, "S"), (40.0, "M"), (60.0, "L")] {
+        session
+            .apply(
+                id,
+                Edit::AddField {
+                    page: 0,
+                    rect: [x, 100.0, x + 14.0, 114.0],
+                    kind: NewField::Radio { group: Some("size".into()), export: export.into() },
+                    name: Some("size".into()),
+                },
+            )
+            .unwrap();
+    }
+    session.apply(id, Edit::SetFieldValue { name: "size".into(), value: FieldValue::Radio(Some("L".into())) }).unwrap();
+    let field = |session: &Session| session.get(id).unwrap().form.iter().find(|f| f.name == "size").unwrap().clone();
+    let state = |field: &pdfcraft_forms::Field| (field.widgets.iter().filter_map(|w| w.on_state.clone()).collect::<Vec<_>>(), field.value.clone());
+    assert_eq!(state(&field(&session)), (vec!["S".to_string(), "M".to_string(), "L".to_string()], vec!["L".into()]));
+
+    session.apply(id, Edit::DeleteWidget { name: "size".into(), widget: 1 }).unwrap();
+    assert_eq!(state(&field(&session)), (vec!["S".to_string(), "L".to_string()], vec!["L".into()]));
+    let saved = session.save_bytes(id).unwrap();
+    let reopened = session.open("radio-deleted.pdf", None, saved, None).unwrap();
+    let reopened_field = session.get(reopened).unwrap().form.iter().find(|f| f.name == "size").unwrap().clone();
+    assert_eq!(state(&reopened_field), (vec!["S".to_string(), "L".to_string()], vec!["L".into()]));
+
+    assert_eq!(session.undo(id).unwrap().as_str(), "Delete field");
+    assert_eq!(state(&field(&session)), (vec!["S".to_string(), "M".to_string(), "L".to_string()], vec!["L".into()]));
+    assert_eq!(session.redo(id).unwrap().as_str(), "Delete field");
+    assert_eq!(state(&field(&session)), (vec!["S".to_string(), "L".to_string()], vec!["L".into()]));
+}
+
+/// The renderer's check covers a redaction applied inside a batch too, with the marks as they
+/// were when it ran: one the batch itself added is checked, and text a later edit of the batch
+/// puts back under a mark refuses the whole batch.
+#[test]
+fn redactions_applied_in_a_batch_get_the_renderer_check() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let page = one_line_page_with("/Font << /F1 4 0 R >>", "", "BT /F1 16 Tf 20 150 Td (Public words then SECRET42) Tj ET");
+    let id = s.open("batch.pdf", None, Arc::new(page), None).unwrap();
+    mark_shown_text(&mut s, id, "SECRET42");
+    let apply = Edit::ApplyRedactions { pages: None };
+    // Text added where the mark was shows under it again: the renderer sees it and refuses. The
+    // box's top edge carries its first line onto the mark's line (the box anchors its text at the
+    // top, y up).
+    let under = AddedText { rect: [150.0, 100.0, 300.0, 160.0], text: "SECRET42 SECRET42".into(), ..Default::default() };
+    let refused = s.apply(id, Edit::Batch { label: "Redact then write".into(), edits: vec![apply.clone(), Edit::AddText { page: 0, text: under }] });
+    assert!(matches!(refused, Err(EditError::Redact(pdfcraft_redact::RedactError::Residue(n))) if n > 0), "{refused:?}");
+    assert!(page_texts(&s, id)[0].contains("SECRET42"), "nothing changed");
+    assert_eq!(s.get(id).unwrap().redaction_marks(), 1);
+    // Applied alone in a batch, the redaction goes through, and the text is gone.
+    s.apply(id, Edit::Batch { label: "Redact".into(), edits: vec![apply] }).unwrap();
+    assert!(!page_texts(&s, id)[0].contains("SECRET42"), "{:?}", page_texts(&s, id));
+    assert_eq!(s.get(id).unwrap().redaction_marks(), 0);
+}
+
+/// A script asking for thousands of resets, each with a long list of names, is bounded: the
+/// names are taken apart once, and resets past the event's time budget are skipped, so the
+/// button answers promptly and the fields it named are reset.
+#[test]
+fn xfa_reset_requests_are_bounded() {
+    let names: Vec<String> = (0..500).map(|i| format!("nothing{i}")).chain(["qty".into()]).collect();
+    let script = format!(r#"for (var i = 0; i &lt; 5000; i++) {{ xfa.host.resetData("{}"); }}"#, names.join(", "));
+    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(r#"xfa.host.messageBox("Hello " + qty.rawValue);"#, &script);
+    let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&tpl));
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("resets.pdf", None, bytes, None).expect("opens");
+    let value = |s: &Session, n: &str| s.get(id).unwrap().form.iter().find(|f| f.name == n).unwrap().value.clone();
+    s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("4".into()) }).unwrap();
+    s.apply(id, Edit::SetFieldValue { name: "price".into(), value: FieldValue::Text("9".into()) }).unwrap();
+    let started = std::time::Instant::now();
+    s.run_javascript(id, "", Some("hello")).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    assert!(value(&s, "qty").is_empty(), "{:?}", value(&s, "qty"));
+    assert_eq!(value(&s, "price"), vec!["9".to_string()]);
+}
+
+/// Table 22, bit 4 (modify) withheld while forms may be filled in: the console's script may
+/// set values, but not make a field read-only, required or hidden, which the property editor
+/// refuses too; optimizing (a rewrite that removes data) is refused; bookmarks from the
+/// structure copy the headings' text out, so they need copying (bit 5) as the text-style
+/// bookmarks do.
+#[test]
+fn fill_only_documents_refuse_property_changes_from_the_console_and_optimizing() {
+    let encrypt = |bytes: Vec<u8>, permissions: i32| {
+        let mut doc = pdfcraft_cos::Document::open(Arc::new(bytes)).unwrap();
+        doc.set_encryption(&pdfcraft_cos::NewEncryption {
+            algorithm: pdfcraft_cos::Algorithm::Aes256,
+            user_password: "",
+            owner_password: "owner",
+            permissions,
+            encrypt_metadata: true,
+            seed: [7; 32],
+        })
+        .unwrap();
+        Arc::new(pdfcraft_cos::write_full(&doc, &Default::default()).unwrap())
+    };
+    let refused = Err(EditError::NotPermitted("changes to the document"));
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("order.pdf", None, encrypt(scripted_form(), -1 ^ 0b1000), None).unwrap();
+    assert!(s.get(id).unwrap().allows_form_filling() && !s.get(id).unwrap().allows_modification());
+    assert_eq!(s.run_javascript(id, "getField('total').readonly = true;", None).map(|_| ()), refused);
+    assert_eq!(s.run_javascript(id, "getField('total').display = display.hidden;", None).map(|_| ()), refused);
+    assert!(!s.get(id).unwrap().form.iter().find(|f| f.name == "total").unwrap().read_only(), "nothing changed");
+    s.run_javascript(id, "getField('price').value = 3;", None).unwrap();
+    assert_eq!(s.get(id).unwrap().form.iter().find(|f| f.name == "price").unwrap().value, ["3"], "values may be filled in");
+    assert_eq!(s.optimize_job(id, &optimize::Settings::default(), &[]).map(|_| ()), refused);
+
+    let id = s.open("tagged.pdf", None, encrypt(tagged_headings_fixture(), -1 ^ 0b1_0000), None).unwrap();
+    assert_eq!(s.apply(id, Edit::BookmarksFromStructure), Err(EditError::NotPermitted("copying text and images")));
+    assert!(s.get(id).unwrap().info.outline.is_empty());
+}
+
+/// A PDF used as a watermark or background has a page copied into the document: one whose
+/// security settings withhold copying (Table 22, bit 5) or assembly (bit 11) is refused, as a
+/// Combine source is, and the owner password lifts it.
+#[test]
+fn restricted_pdf_mark_sources_are_refused() {
+    let (mut s, id) = session_with(1);
+    let mark = |bytes: Arc<Vec<u8>>| Edit::AddWatermark {
+        pages: vec![0],
+        settings: Watermark::default(),
+        replace: false,
+        file: Some(MarkFile { name: "src.pdf".into(), bytes, page: 0 }),
+    };
+    for withheld in [0b1_0000, 0b100_0000_0000] {
+        let err = s.apply(id, mark(protected("", "owner", -1 ^ withheld))).unwrap_err();
+        assert_eq!(err, EditError::Source("src.pdf: its security settings don't allow copying pages".into()));
+    }
+    assert!(s.get(id).unwrap().info.outline.is_empty() && s.get(id).unwrap().can_undo().is_none(), "nothing changed");
+    s.apply(id, mark(protected("", "owner", -1))).unwrap();
+}
+
+/// Exporting comments or form data (an XFA form's datasets whole, as XML or XDP) copies them out
+/// of the document: one whose security settings withhold copying (Table 22, bit 5) refuses it,
+/// as the text exports do, and the owner password lifts it.
+#[test]
+fn xfa_data_export_needs_copying_permission() {
+    let data = "<form><page1><country>JP</country></page1></form>";
+    let mut doc = pdfcraft_cos::Document::open(Arc::new(pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(data)))).unwrap();
+    doc.set_encryption(&pdfcraft_cos::NewEncryption {
+        algorithm: pdfcraft_cos::Algorithm::Aes256,
+        user_password: "",
+        owner_password: "owner",
+        permissions: -1 ^ 0b1_0000,
+        encrypt_metadata: true,
+        seed: [7; 32],
+    })
+    .unwrap();
+    let bytes = Arc::new(pdfcraft_cos::write_full(&doc, &Default::default()).unwrap());
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("fields.pdf", None, bytes.clone(), None).unwrap();
+    assert!(s.get(id).unwrap().info.xfa.is_some() && !s.get(id).unwrap().allows_copying());
+    for format in [DataFormat::Xml, DataFormat::Xdp, DataFormat::Xfdf, DataFormat::Fdf] {
+        assert_eq!(s.export_data(id, format, false, true).map(|_| ()), Err(EditError::NotPermitted("copying text and images")));
+    }
+    let oid = s.open("fields.pdf", None, bytes, Some("owner")).unwrap();
+    let xml = String::from_utf8(s.export_data(oid, DataFormat::Xml, false, true).unwrap()).unwrap();
+    assert!(xml.contains("<country>JP</country>"), "{xml}");
 }

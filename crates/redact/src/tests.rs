@@ -255,6 +255,61 @@ fn vertical_writing_text_under_a_mark_fails_closed() {
     assert_eq!(r.glyphs, 2, "the horizontal control is redacted: {r:?}");
 }
 
+/// A page showing CIDs 1 to 4 at x 100, y 50 in a Type0 font whose embedded CMap sets its
+/// writing mode with `/WMode {wmode} def` in its program only, not in its dictionary.
+fn cmap_program_page(wmode: u8) -> Document {
+    cmap_page_with(wmode, "", Vec::new())
+}
+
+/// [`cmap_program_page`] with `dict` added to the CMap stream's dictionary, and `extra` objects (from 7 0).
+fn cmap_page_with(wmode: u8, dict: &str, extra: Vec<Vec<u8>>) -> Document {
+    let program = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /WMode {wmode} def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0000> <FFFF> 0 endcidrange endcmap CMapName currentdict /CMap defineresource pop end end"
+    );
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F2 5 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F2 10 Tf 100 50 Td <0001000200030004> Tj ET"),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding 6 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /DW 1000 >>] >>".to_vec(),
+        stream(&format!("/Type /CMap /CMapName /Custom {dict}"), program.as_bytes()),
+    ];
+    objects.extend(extra);
+    pdf(objects)
+}
+
+/// An indirect `/WMode 1` in the CMap's dictionary is vertical, whatever its program says.
+#[test]
+fn an_indirect_wmode_in_the_cmap_dictionary_fails_closed() {
+    let mut vdoc = cmap_page_with(0, "/WMode 7 0 R", vec![b"1".to_vec()]);
+    mark(&mut vdoc, 0, &[[95.0, 40.0, 140.0, 70.0]], "");
+    assert_eq!(apply(&mut vdoc, None), Err(RedactError::VerticalText(1)));
+}
+
+/// The renderer takes the writing mode from the CMap program; its dictionary need not repeat it.
+#[test]
+fn a_cmap_vertical_only_in_its_program_fails_closed() {
+    let mut vdoc = cmap_program_page(1);
+    mark(&mut vdoc, 0, &[[95.0, 40.0, 140.0, 70.0]], "");
+    assert_eq!(apply(&mut vdoc, None), Err(RedactError::VerticalText(1)));
+    let mut hdoc = cmap_program_page(0);
+    mark(&mut hdoc, 0, &[[95.0, 40.0, 140.0, 70.0]], "");
+    assert!(apply(&mut hdoc, None).is_ok(), "a horizontal program is redacted normally");
+}
+
+/// Hidden-text removal measures vertical text horizontally, so it can't tell whether the text is
+/// off the page: the scan counts it and the removal refuses, rather than report it sanitized.
+#[test]
+fn hidden_text_removal_refuses_vertical_text() {
+    use crate::sanitize::{Hidden, remove_hidden, scan};
+    let mut doc = cmap_program_page(1);
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert!(counts[&Hidden::HiddenText] > 0, "the scan must not report no hidden text");
+    assert_eq!(remove_hidden(&mut doc, &[Hidden::HiddenText]), Err(RedactError::VerticalText(1)));
+    let horizontal: HashMap<Hidden, usize> = scan(&cmap_program_page(0)).into_iter().collect();
+    assert_eq!(horizontal[&Hidden::HiddenText], 0, "horizontal text on the page is not counted");
+}
+
 #[test]
 fn images_are_removed_or_have_their_pixels_cleared() {
     // Image 1 is fully covered; image 2 (4×1 gray, all white) is half covered.
@@ -482,6 +537,22 @@ fn redacted_form_must_not_retain_inherited_pattern_cell_text() {
     let before = write_full(&doc, &SaveOptions::default()).unwrap();
     assert!(matches!(apply(&mut doc, None), Err(RedactError::Pattern { reason: PatternProblem::Content, .. })));
     assert_eq!(write_full(&doc, &SaveOptions::default()).unwrap(), before, "inherited pattern refusal must be atomic");
+}
+
+/// A horizontal stroke's construction box has no area, so it overlapped nothing and stayed under
+/// the mark. The painted stroke is as wide as the line: a 12 pt line centred 5 pt above the mark
+/// reaches into it and goes; a 1 pt line there does not and stays.
+#[test]
+fn a_stroke_is_removed_by_its_painted_width() {
+    let src = b"12 w 10 60 m 100 60 l S 1 w 10 60 m 100 60 l S 4 w 10 50 m 100 50 l S";
+    let mut doc = one_page(src, "", vec![]);
+    mark(&mut doc, 0, &[[40.0, 45.0, 60.0, 55.0]], "");
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!(r.paths_removed, 2, "{r:?}");
+    let c = content(&doc, 0);
+    assert!(!c.contains("12 w\n10 60 m"), "the wide line reaches the mark: {c}");
+    assert!(c.contains("1 w\n10 60 m\n100 60 l\nS"), "the thin line beside it stays: {c}");
+    assert!(!c.contains("10 50 m"), "the line through the mark goes: {c}");
 }
 
 #[test]
@@ -2805,12 +2876,15 @@ fn a_tag_walk_cut_short_is_refused() {
     let page = ObjRef::new(3, 0);
     let changed: std::collections::HashSet<i64> = [0].into();
     let mut doc = pdf(objs.clone());
-    assert_eq!(crate::tags::clean_within(&mut doc, page, None, &changed, &Default::default(), 100).unwrap(), 1);
+    assert_eq!(crate::tags::clean_within(&mut doc, page, crate::tags::Streams::Page(&[]), &changed, &Default::default(), 100).unwrap(), 1);
     let figure = doc.get(ObjRef::new(8, 0)).as_dict().cloned().unwrap();
     assert!(figure.contains(b"Alt"), "a walk that finishes keeps an unrelated element's text");
 
     let mut doc = pdf(objs);
-    assert!(matches!(crate::tags::clean_within(&mut doc, page, None, &changed, &Default::default(), 1), Err(RedactError::Tags)));
+    assert!(matches!(
+        crate::tags::clean_within(&mut doc, page, crate::tags::Streams::Page(&[]), &changed, &Default::default(), 1),
+        Err(RedactError::Tags)
+    ));
 }
 
 /// #2532 follow-up: an element reached only through the parent tree or the ID tree, not from
@@ -4182,6 +4256,171 @@ fn a_type3_text_layer_is_redacted_like_any_other() {
     assert_eq!(under(&mut doc, 0, &[[98.0, 96.0, 112.0, 110.0]]), 0, "nothing is left under the mark");
 }
 
+/// One page drawing `SECRET` in the `/OC /L` block, with layer 7 0 R in the default
+/// configuration `config` (objects 8 and up are `extra`).
+fn layer_state_page(config: Vec<(&str, Object)>, resource: &str, extra: Vec<Vec<u8>>) -> Document {
+    let mut objects = vec![b"<< /Type /OCG /Name (Secret) >>".to_vec()];
+    objects.extend(extra);
+    let mut doc = one_page(b"/OC /L BDC BT /F1 10 Tf 10 100 Td (SECRET) Tj ET EMC", &format!("/Properties << /L {resource} >>"), objects);
+    let config = Object::Dict(Dict::from_iter(config.into_iter().map(|(k, v)| (k.as_bytes().to_vec(), v))));
+    let root = doc.root().unwrap();
+    doc.update_dict(root, |d| {
+        d.set(
+            b"OCProperties".to_vec(),
+            Object::Dict(Dict::from_iter([(b"OCGs".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(7, 0))])), (b"D".to_vec(), config)])),
+        );
+    })
+    .unwrap();
+    doc
+}
+
+fn assert_layer_secret_removed(mut doc: Document) {
+    use crate::sanitize::{Hidden, remove_hidden, scan};
+    let counts = scan(&doc);
+    assert!(counts.iter().any(|(h, n)| *h == Hidden::HiddenLayers && *n > 0), "{counts:?}");
+    remove_hidden(&mut doc, &[Hidden::HiddenLayers]).unwrap();
+    let saved = Document::open(Arc::new(write_full(&doc, &SaveOptions::default()).unwrap())).unwrap();
+    assert!(!pdfcraft_edit::text_lines(&saved, 0).unwrap().iter().any(|line| line.text.contains("SECRET")));
+}
+
+#[test]
+fn an_indirect_base_state_off_hides_the_layer() {
+    assert_layer_secret_removed(layer_state_page(vec![("BaseState", Object::Ref(ObjRef::new(8, 0)))], "7 0 R", vec![b"/OFF".to_vec()]));
+}
+
+#[test]
+fn a_chained_base_state_off_hides_the_layer() {
+    assert_layer_secret_removed(layer_state_page(
+        vec![("BaseState", Object::Ref(ObjRef::new(8, 0)))],
+        "7 0 R",
+        vec![b"9 0 R".to_vec(), b"/OFF".to_vec()],
+    ));
+}
+
+#[test]
+fn a_chained_membership_type_is_evaluated() {
+    assert_layer_secret_removed(layer_state_page(
+        vec![("BaseState", Object::name("ON"))],
+        "8 0 R",
+        vec![b"<< /Type 9 0 R /OCGs [7 0 R] /P /AllOff >>".to_vec(), b"10 0 R".to_vec(), b"/OCMD".to_vec()],
+    ));
+}
+
+#[test]
+fn off_wins_over_on_when_the_base_state_is_off() {
+    assert_layer_secret_removed(layer_state_page(
+        vec![
+            ("BaseState", Object::name("OFF")),
+            ("ON", Object::Array(vec![Object::Ref(ObjRef::new(7, 0))])),
+            ("OFF", Object::Array(vec![Object::Ref(ObjRef::new(7, 0))])),
+        ],
+        "7 0 R",
+        Vec::new(),
+    ));
+}
+
+#[test]
+fn a_membership_dictionary_with_an_indirect_type_is_evaluated() {
+    assert_layer_secret_removed(layer_state_page(
+        vec![("BaseState", Object::name("ON"))],
+        "8 0 R",
+        vec![b"<< /Type 9 0 R /OCGs [7 0 R] /P /AllOff >>".to_vec(), b"/OCMD".to_vec()],
+    ));
+}
+
+#[test]
+fn a_mark_whose_subtype_is_an_indirect_name_is_applied() {
+    // `/Subtype` may be an indirect reference (ISO 32000-2 §7.3.10); the audit reads it that way.
+    // Passing over the mark would leave the text under it while the others report success.
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [7 0 R] >>".to_vec(),
+        stream("", b"BT /F1 10 Tf 20 20 Td (SECRET) Tj ET"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        b"<< /Type /Annot /Subtype 8 0 R /Rect [10 10 90 40] >>".to_vec(),
+        b"/Redact".to_vec(),
+    ];
+    let mut doc = pdf(objs);
+    assert_eq!(marks(&doc).len(), 1, "the mark is found");
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!(r.marks, 1);
+    assert!(r.glyphs >= 6, "the text under the mark went: {r:?}");
+    assert!(marks(&doc).is_empty(), "the mark itself went");
+}
+
+#[test]
+fn a_mark_written_in_place_with_an_indirect_subtype_is_refused() {
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [<< /Type /Annot /Subtype 5 0 R /Rect [10 10 70 40] >>] >>"
+            .to_vec(),
+        stream("", b"BT ET"),
+        b"/Redact".to_vec(),
+    ];
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[100.0, 100.0, 120.0, 120.0]], "");
+    assert!(matches!(apply(&mut doc, None), Err(RedactError::UnreadableMark(1))));
+}
+
+#[test]
+fn annotations_written_in_place_go_when_covered_or_hanging_off_a_removed_one() {
+    // `/Annots` may hold dictionaries rather than references. One under the mark, a reply to a
+    // removed highlight on the same page and on another, and a reply to that inline comment's
+    // pop-up must all go; an inline comment elsewhere stays.
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Annots [6 0 R \
+          << /Type /Annot /Subtype /Text /Rect [30 15 40 25] /Contents (INLINE-UNDER) /Popup 7 0 R >> \
+          << /Type /Annot /Subtype /Text /Rect [250 250 270 270] /IRT 6 0 R /Contents (INLINE-REPLY) >> \
+          << /Type /Annot /Subtype /Text /Rect [250 100 270 120] /Contents (INLINE-KEPT) >> 7 0 R] >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Annots [\
+          << /Type /Annot /Subtype /Text /Rect [250 250 270 270] /IRT 6 0 R /Contents (OTHER-PAGE-INLINE-REPLY) >> \
+          << /Type /Annot /Subtype /Text /Rect [200 200 220 220] /IRT 7 0 R /Contents (POPUP-INLINE-REPLY) >>] >>"
+            .to_vec(),
+        stream("", b"BT ET"),
+        b"<< /Type /Annot /Subtype /Highlight /Rect [20 20 60 30] /QuadPoints [20 30 60 30 20 20 60 20] /Contents (HIGHLIGHT-NOTE) >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Popup /Rect [200 150 290 190] /Contents (INLINE-POPUP) >>".to_vec(),
+    ];
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[10.0, 10.0, 70.0, 40.0]], "");
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!(r.annotations, 5, "the highlight, the inline comment and the three replies: {r:?}");
+    let pages = pdfcraft_model::pages(&doc);
+    assert_eq!(annots_of(&doc, &pages[0].dict).len(), 1, "only the inline comment elsewhere stays");
+    assert!(annots_of(&doc, &pages[1].dict).is_empty(), "the replies leave page 2");
+    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
+    for gone in [&b"HIGHLIGHT-NOTE"[..], b"INLINE-UNDER", b"INLINE-REPLY", b"OTHER-PAGE-INLINE-REPLY", b"POPUP-INLINE-REPLY", b"INLINE-POPUP"] {
+        assert!(!bytes.windows(gone.len()).any(|w| w == gone), "{} survived the save", String::from_utf8_lossy(gone));
+    }
+    assert!(bytes.windows(11).any(|w| w == b"INLINE-KEPT"));
+}
+
+#[test]
+fn a_reply_with_a_parent_link_is_counted_whatever_order_the_walk_takes() {
+    // 7 hangs off 6 (/Parent) and off 8 (/IRT): the walk can reach it by its /Parent link first
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Annots [6 0 R 8 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Annots [7 0 R] >>".to_vec(),
+        stream("", b"BT ET"),
+        b"<< /Type /Annot /Subtype /Text /Rect [20 20 40 40] /Contents (PARENT-NOTE) /Popup 8 0 R >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Text /Rect [250 250 270 270] /Parent 6 0 R /IRT 8 0 R /Contents (BOTH-LINKS) >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Popup /Rect [200 150 290 190] /Parent 6 0 R >>".to_vec(),
+    ];
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[10.0, 10.0, 70.0, 50.0]], "");
+    let report = apply(&mut doc, None).unwrap();
+    let second = pdfcraft_model::pages(&doc).swap_remove(1);
+    assert!(annots_of(&doc, &second.dict).is_empty());
+    assert_eq!(report.annotations, 2, "the mark's own comment and the one reply: {report:?}");
+}
+
 #[test]
 fn a_rewritten_form_xobject_drops_the_source_text_of_added_content() {
     // A form drawing invisible text whose dictionary repeats it in /PCAdded.
@@ -4206,4 +4445,171 @@ fn a_redacted_form_xobject_drops_the_source_text_of_added_content() {
     apply(&mut doc, None).unwrap();
     let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
     assert!(!bytes.windows(4).any(|w| w == b"1234"), "redacted text left in the saved file");
+}
+
+/// A Screen annotation's `/A` and a push button field's own `/A` (its widget has none) are actions
+/// too: the scan counts them and removing actions takes them out, so the script leaves the file.
+#[test]
+fn screen_and_field_primary_actions_are_removed() {
+    use crate::sanitize::{Hidden, remove_hidden, scan};
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [6 0 R 8 0 R] >>".to_vec(),
+        stream("", b""),
+        b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Screen /Rect [0 0 10 10] /A 5 0 R >>".to_vec(),
+        b"<< /FT /Btn /Ff 65536 /T (b) /A 5 0 R /Kids [8 0 R] >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /Rect [20 20 40 40] /Parent 7 0 R >>".to_vec(),
+    ]);
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert_eq!(counts[&Hidden::LinksActionsScripts], 2, "the Screen's and the field's actions");
+    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
+    for r in [6, 7] {
+        assert!(!doc.get(ObjRef::new(r, 0)).as_dict().unwrap().contains(b"A"), "object {r} keeps its action");
+    }
+    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
+}
+
+/// A direct annotation dictionary in `/Annots` holds its own action: removal clears it there, not
+/// only from annotations that are indirect objects.
+#[test]
+fn removing_actions_clears_a_direct_annotation_action() {
+    use crate::sanitize::{Hidden, remove_hidden, scan};
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [<< /Type /Annot /Subtype /Screen /Rect [10 10 50 50] /A << /S /JavaScript /JS (app.alert\\(1\\)) >> >>] >>"
+            .to_vec(),
+        stream("", b"BT ET"),
+    ];
+    let mut doc = pdf(objs);
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert!(counts[&Hidden::LinksActionsScripts] > 0, "{counts:?}");
+    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
+    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
+    assert!(!bytes.windows(10).any(|w| w == b"JavaScript"), "the direct annotation's action survived the save");
+}
+
+/// A widget field no page lists, with `/Subtype`, still counts for the actions scan when it holds
+/// an action, as removal clears it.
+#[test]
+fn an_unlisted_widget_field_action_is_counted() {
+    use crate::sanitize::{Hidden, scan};
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
+        stream("", b"BT ET"),
+        b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /Rect [0 0 10 10] /A << /S /JavaScript /JS (x) >> >>".to_vec(),
+    ];
+    let doc = pdf(objs);
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert!(counts[&Hidden::LinksActionsScripts] > 0, "{counts:?}");
+}
+
+#[test]
+fn an_inline_widget_takes_its_field_even_with_no_referenced_widget() {
+    // The field's only widget is written in place in `/Annots`, so no referenced widget names it:
+    // the field (and its value) must still go with the widget under the mark.
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [<< /Type /Annot /Subtype /Widget /Rect [20 20 60 30] /Parent 6 0 R >>] >>"
+            .to_vec(),
+        stream("", b"BT ET"),
+        b"<< >>".to_vec(),
+        b"<< /FT /Tx /T (name) /V (FIELD-SECRET) >>".to_vec(),
+    ];
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[10.0, 10.0, 70.0, 40.0]], "");
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!(r.fields, 1, "{r:?}");
+    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
+    assert!(!bytes.windows(12).any(|w| w == b"FIELD-SECRET"), "the field value survived the save");
+}
+
+/// A chain of replies listed deepest first, across two pages: each pass of the old fixed-point
+/// loops removed one reply and searched a growing list for every reply, cubic work in the chain.
+/// The replies are indexed by parent and walked once now, and the whole chain still goes.
+#[test]
+fn a_reverse_ordered_reply_chain_is_removed_in_linear_work() {
+    const N: usize = 6_000;
+    let first = 7;
+    let half = N / 2;
+    let refs = |range: std::ops::Range<usize>| range.rev().map(|k| format!("{} 0 R ", first + k)).collect::<String>();
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Annots [{}] >>", refs(0..half + 1)).into_bytes(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 6 0 R /Annots [{}] >>", refs(half + 1..N + 1)).into_bytes(),
+        stream("", b""),
+        stream("", b""),
+        b"<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /Contents (SECRET_COMMENT) >>".to_vec(),
+    ];
+    objs.extend((1..=N).map(|k| format!("<< /Type /Annot /Subtype /Text /Rect [200 200 210 210] /IRT {} 0 R >>", first + k - 1).into_bytes()));
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[5.0, 5.0, 25.0, 25.0]], "");
+    let started = std::time::Instant::now();
+    assert_eq!(apply(&mut doc, None).unwrap().annotations, N + 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    for p in pdfcraft_model::pages(&doc) {
+        assert!(annots_of(&doc, &p.dict).is_empty(), "a reply stayed listed");
+    }
+}
+
+/// A hairline under a shrinking CTM still paints about a device pixel: its pad must not shrink
+/// with the CTM, or a mark on that ink misses it.
+#[test]
+fn a_hairline_under_a_shrinking_ctm_is_padded_by_half_a_unit() {
+    // Device line from (10, 10) to (50, 10); the mark lies on its painted pixel, above its axis.
+    let mut doc = one_page(b"0.01 0 0 0.01 0 0 cm 0 w 1000 1000 m 5000 1000 l S", "", vec![]);
+    mark(&mut doc, 0, &[[20.0, 10.2, 30.0, 10.4]], "");
+    assert_eq!(apply(&mut doc, None).unwrap().paths_removed, 1);
+}
+
+/// One `re` has four mitred corners: it is padded by the miter limit like any joined path.
+#[test]
+fn a_rectangle_stroke_is_padded_for_its_mitred_corners() {
+    let mut doc = one_page(b"2 w 100 100 50 50 re S", "", vec![]);
+    // Past half the line width from the rectangle, inside the miter reach.
+    mark(&mut doc, 0, &[[155.0, 120.0, 160.0, 130.0]], "");
+    assert_eq!(apply(&mut doc, None).unwrap().paths_removed, 1);
+}
+
+/// A projecting square cap's outer corner reaches lw/2 x sqrt(2) from the endpoint. Under a shear
+/// it maps past a pad of lw/2 times the CTM's stretch (the review's example: corner at x = 12).
+#[test]
+fn a_square_cap_corner_under_a_shear_is_inside_the_pad() {
+    let mut doc = one_page(b"1 0 1 1 0 0 cm 2 J 2 w 0 0 m 10 0 l S", "", vec![]);
+    mark(&mut doc, 0, &[[11.8, 0.8, 11.9, 0.95]], "");
+    assert_eq!(apply(&mut doc, None).unwrap().paths_removed, 1);
+}
+
+/// 2 000 elements share one indirect `/K` array that lists one leaf element 2 000 times: the walk
+/// queued and recorded every listing, four million, for a few thousand objects. Its work is now
+/// bounded by the references it may visit, and past that the cleanup is refused.
+#[test]
+fn a_shared_kids_array_of_repeats_is_refused_not_expanded() {
+    const N: usize = 2_000;
+    let mut doc = one_page(b"BT /F1 10 Tf 10 100 Td (SECRET) Tj ET", "", vec![]);
+    let leaf = doc.add(Object::Dict(Dict::from_iter([(b"S".to_vec(), Object::name("Span"))])));
+    let shared = doc.add(Object::Array(vec![Object::Ref(leaf); N]));
+    let elements: Vec<Object> = (0..N)
+        .map(|_| Object::Ref(doc.add(Object::Dict(Dict::from_iter([(b"S".to_vec(), Object::name("P")), (b"K".to_vec(), Object::Ref(shared))])))))
+        .collect();
+    let root = doc.add(Object::Dict(Dict::from_iter([(b"Type".to_vec(), Object::name("StructTreeRoot")), (b"K".to_vec(), Object::Array(elements))])));
+    let catalog = doc.root().unwrap();
+    doc.update_dict(catalog, |d| d.set(b"StructTreeRoot".to_vec(), Object::Ref(root))).unwrap();
+    let gone: HashSet<ObjRef> = [ObjRef::new(999_999, 0)].into_iter().collect();
+    let started = std::time::Instant::now();
+    assert!(matches!(crate::tags::drop_object_refs_within(&mut doc, &gone, 10_000), Err(RedactError::Tags)));
+    let page = pdfcraft_model::pages(&doc)[0].obj;
+    let changed: HashSet<i64> = [0].into_iter().collect();
+    assert!(matches!(
+        crate::tags::clean_within(&mut doc, page, crate::tags::Streams::Page(&[]), &changed, &Default::default(), 10_000),
+        Err(RedactError::Tags)
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }

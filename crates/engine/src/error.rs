@@ -69,6 +69,8 @@ pub enum EditError {
     SignedRewrite(String),
     #[error("this document is signed: rewriting it would invalidate its signatures (save it incrementally instead)")]
     Signed,
+    #[error("this document is certified (DocMDP P={0}), and the certification doesn't allow {1}")]
+    Certification(u8, String),
     #[error("{0}")]
     Invalid(String),
 }

@@ -356,7 +356,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         // notice users know; Tesseract's reasons are catalog keys of their own.
         let text = match d.engine {
             pdfcraft_engine::ocr::EngineChoice::Tesseract => crate::i18n::t(&why).to_string(),
-            _ => tl!("Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.")
+            _ => tl!("Text recognition isn't installed: its model files are missing. Reinstall PDF Forge, or set PDFCRAFT_MODELS to the folder that holds them.")
                 .to_string(),
         };
         ui.label(egui::RichText::new(text).small().color(t.text_muted));
@@ -792,6 +792,12 @@ pub(crate) fn run_batch_files(
         if let Ok(mut s) = progress.lock() {
             s.done = i;
         }
+        // The output goes under the chosen folder by this name: a path, or a name with
+        // directory parts, would write somewhere else.
+        if !super::files::is_plain_file_name(&name) {
+            failed.push(format!("{name}: not a plain file name"));
+            continue;
+        }
         let r = pdfcraft_engine::ocr::recognize_file(&name, Arc::new(bytes), None, settings.clone(), recognizers, |_, _| true);
         match r {
             Ok(res) if res.skipped() => skipped += 1,
@@ -1143,6 +1149,27 @@ mod tests {
         let progress = Mutex::new(BatchProgress { total: files.len(), ..Default::default() });
         let msg = run_batch_files(files, settings, &recognizers, &progress, |_, _| Err("disk full".into()));
         assert!(msg.contains("; failed: scan.pdf: disk full"), "{msg}");
+    }
+
+    /// An output name that carries a path would write outside the chosen folder: the batch
+    /// refuses it before recognition, counts it as failed, and never calls `write` for it.
+    #[test]
+    fn batch_refuses_an_output_name_that_is_not_a_plain_file_name() {
+        let s = pdfcraft_engine::Session::new();
+        let pdf = s.create_from_text("t", "fake scan").expect("fixture");
+        let files = vec![("../escape.pdf".into(), pdf.to_vec()), ("sub/escape.pdf".into(), pdf.to_vec())];
+        let progress = Mutex::new(BatchProgress { total: files.len(), ..Default::default() });
+        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 95.0 }), secondary: None };
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = writes.clone();
+        let settings = OcrSettings { skip_text_pages: false, ..Default::default() };
+        let msg = run_batch_files(files, settings, &recognizers, &progress, move |_, _| {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0, "no file is written under a foreign name");
+        assert!(msg.contains("../escape.pdf: not a plain file name"), "{msg}");
+        assert!(msg.contains("sub/escape.pdf: not a plain file name"), "{msg}");
     }
 
     /// The batch note follows the settings' low-confidence threshold (60 by default), not a

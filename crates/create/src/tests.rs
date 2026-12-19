@@ -316,6 +316,13 @@ fn a_tiny_png_claiming_huge_dimensions_is_refused_before_allocating() {
     }
 }
 
+#[test]
+fn a_small_png_claiming_a_large_frame_is_refused_before_zero_filling() {
+    // 100 MP RGBA = 400 MB is under the 2 GiB ceiling, but 68 bytes cannot hold it.
+    let r = from_images(&[("big.png".into(), png_claiming(10_000, 10_000))]);
+    assert!(matches!(&r, Err(CreateError::Image(_, m)) if m.contains("too large")));
+}
+
 /// Likewise a PNG: the png crate's limits don't cover the frame buffer, which its header sizes
 /// (60000x60000 RGBA is 14.4 GB). Refused before anything is allocated, not after.
 #[test]
@@ -939,6 +946,106 @@ fn damaged_masks_and_sizes_never_panic() {
         let _ = extract_images(&doc, &[0], 0);
         let _ = image_file(&doc, r);
     }
+}
+
+#[test]
+fn forms_sharing_one_resource_dictionary_read_it_once() {
+    // Thousands of forms whose resources are one dictionary listing every form and one image: each
+    // form used to go through the whole list again, and add the image again each time.
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    let image = doc.add(Object::Stream(Stream::from_raw(image_dict(1, 1, "DeviceGray", 8), vec![9])));
+    let xobjects = doc.add(Object::Dict(Dict::new()));
+    let mut res = Dict::new();
+    res.set(b"XObject".to_vec(), Object::Ref(xobjects));
+    let res = doc.add(Object::Dict(res));
+    let mut list = Dict::new();
+    list.set(b"Im".to_vec(), Object::Ref(image));
+    for i in 0..2_000 {
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("XObject"));
+        d.set(b"Subtype".to_vec(), Object::name("Form"));
+        d.set(b"Resources".to_vec(), Object::Ref(res));
+        let form = doc.add(Object::Stream(Stream::from_raw(d, Vec::new())));
+        list.set(format!("F{i}").into_bytes(), Object::Ref(form));
+    }
+    doc.set(xobjects, Object::Dict(list));
+    let (mut visited, mut images, mut out) = (crate::extract::Visited::new(), std::collections::HashSet::new(), Vec::new());
+    crate::extract::XOBJECT_DICTS_READ.with(|n| n.set(0));
+    crate::extract::collect(&doc, &Object::Ref(res), 0, &mut visited, &mut images, &mut out);
+    assert_eq!(out, [image]);
+    assert_eq!(crate::extract::XOBJECT_DICTS_READ.with(std::cell::Cell::get), 1, "the shared list is read once");
+    // Read again, from another page sharing them, the resources give nothing new.
+    let mut again = Vec::new();
+    crate::extract::collect(&doc, &Object::Ref(res), 0, &mut visited, &mut images, &mut again);
+    assert!(again.is_empty());
+
+    // Through a page that draws one of the forms, the image is exported once, after the page's own.
+    let page = pdfcraft_model::pages(&doc)[0].clone();
+    let mut page_res = doc.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+    let mut xo = doc.resolve(page_res.get(b"XObject").unwrap()).as_dict().cloned().unwrap();
+    xo.set(b"Fm".to_vec(), Dict::clone(doc.get(xobjects).as_dict().unwrap()).get(b"F0").unwrap().clone());
+    page_res.set(b"XObject".to_vec(), Object::Dict(xo));
+    doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(page_res))).unwrap();
+    let out = extract_images(&doc, &[0], 0);
+    assert_eq!(out.images.iter().map(|i| i.object).filter(|r| *r == image).count(), 1);
+    assert_eq!(out.images.len(), 2, "{out:?}");
+}
+
+#[test]
+fn image_data_far_past_its_samples_is_not_decoded() {
+    // A grey image of one pixel whose Flate stream inflates to 64 MiB: only the first byte is a
+    // sample, so the export stops decoding long before the rest and leaves the image out.
+    let bomb = |w: i64, h: i64, len: usize| {
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| Stream::flate(image_dict(w, h, "DeviceGray", 8), &vec![7u8; len]));
+        doc
+    };
+    let out = extract_images(&bomb(1, 1, 64 << 20), &[0], 0);
+    assert!(out.images.is_empty() && out.skipped.len() == 1, "{out:?}");
+    // Data a little past the samples, as encoders leave, still exports.
+    let (ext, rgba) = exported_rgba(&bomb(4, 2, 4 * 2 + 64));
+    assert_eq!((ext, rgba), ("png", [7, 7, 7, 255].repeat(8)));
+
+    // The same for a soft mask: it is not decoded, and the image exports without it.
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let m = doc.add(Object::Stream(Stream::flate(image_dict(1, 1, "DeviceGray", 8), &vec![0u8; 64 << 20])));
+        let mut d = image_dict(4, 2, "DeviceRGB", 8);
+        d.set(b"SMask".to_vec(), Object::Ref(m));
+        Stream::from_raw(d, vec![10; 24])
+    });
+    assert_eq!(alphas(&exported_rgba(&doc).1), [255; 8]);
+}
+
+#[test]
+fn a_jpeg_with_thousands_of_extended_xmp_chunks_is_exported_without_decoding() {
+    // Export decodes a JPEG with a soft mask, or a JPEG soft mask, to make a PNG with alpha: a JPEG
+    // whose Extended XMP chunks would take the decoder quadratic time is written as it is instead,
+    // and such a mask is left out, without reaching the decoder.
+    let flood = crate::upright_image::tests::with_extended_xmp_chunks(&real_jpeg(), 5_000);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let mask = doc.add(Object::Stream(Stream::from_raw(image_dict(4, 2, "DeviceGray", 8), vec![0; 8])));
+        let mut d = image_dict(4, 2, "DeviceGray", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        d.set(b"SMask".to_vec(), Object::Ref(mask));
+        Stream::from_raw(d, flood.clone())
+    });
+    crate::extract::JPEGS_DECODED.with(|n| n.set(0));
+    let out = extract_images(&doc, &[0], 0);
+    assert_eq!((out.images[0].extension, &out.images[0].data), ("jpg", &flood));
+
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let mut md = image_dict(4, 2, "DeviceGray", 8);
+        md.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        let mask = doc.add(Object::Stream(Stream::from_raw(md, flood.clone())));
+        let mut d = image_dict(4, 2, "DeviceRGB", 8);
+        d.set(b"SMask".to_vec(), Object::Ref(mask));
+        Stream::from_raw(d, vec![10; 24])
+    });
+    assert_eq!(alphas(&exported_rgba(&doc).1), [255; 8]);
+    assert_eq!(crate::extract::JPEGS_DECODED.with(std::cell::Cell::get), 0);
 }
 
 #[test]
@@ -2695,4 +2802,67 @@ fn proportions_up_to_the_limit_scale_as_they_did() {
     // A mask of its image's size comes through as it is.
     let mask = noise(20, 10);
     assert_eq!(crate::extract::scaled(&mask, 20, 10), mask);
+}
+
+/// A chain of forms deeper than the walk's limit is cut on the first page; a later page that
+/// draws a form from the middle of the chain reaches the image at its end, so it is exported.
+#[test]
+fn a_form_first_met_near_the_depth_limit_is_walked_again_from_a_shallower_page() {
+    let mut doc = Document::new_empty();
+    let mut img = Dict::new();
+    img.set(b"Type".to_vec(), Object::name("XObject"));
+    img.set(b"Subtype".to_vec(), Object::name("Image"));
+    let image = doc.add(Object::Stream(Stream::from_raw(img, Vec::new())));
+    let xobjects = |name: &[u8], r: ObjRef| {
+        let mut xo = Dict::new();
+        xo.set(name.to_vec(), Object::Ref(r));
+        let mut res = Dict::new();
+        res.set(b"XObject".to_vec(), Object::Dict(xo));
+        Object::Dict(res)
+    };
+    // F13 draws the image; F1..F12 each draw the next.
+    let mut forms = Vec::new();
+    let mut inner = xobjects(b"Im", image);
+    for _ in 0..13 {
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("XObject"));
+        d.set(b"Subtype".to_vec(), Object::name("Form"));
+        d.set(b"Resources".to_vec(), inner);
+        let form = doc.add(Object::Stream(Stream::from_raw(d, Vec::new())));
+        forms.push(form);
+        inner = xobjects(b"X", form);
+    }
+    forms.reverse(); // forms[0] is F1, forms[11] is F12.
+    let (mut visited, mut images, mut out) = (crate::extract::Visited::new(), std::collections::HashSet::new(), Vec::new());
+    crate::extract::collect(&doc, &xobjects(b"X", forms[0]), 0, &mut visited, &mut images, &mut out);
+    assert!(out.is_empty(), "the image is past the limit from F1");
+    crate::extract::collect(&doc, &xobjects(b"Y", forms[11]), 0, &mut visited, &mut images, &mut out);
+    assert_eq!(out, [image]);
+}
+
+/// A CMYK JPEG past the decoder's Extended XMP bound is still decoded (its chunks left out) and
+/// exported with the colours the page shows, not written as stored, which inverts them.
+#[test]
+fn a_cmyk_jpeg_flooded_with_extended_xmp_is_exported_in_its_colours() {
+    let jpeg = crate::upright_image::tests::with_extended_xmp_chunks(&flat_four_component_jpeg([255, 0, 0, 0], 0), 5_000);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let mut d = image_dict(8, 8, "DeviceCMYK", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        let m = doc.add(Object::Stream(Stream::from_raw(image_dict(8, 8, "DeviceGray", 8), vec![255; 64])));
+        d.set(b"SMask".to_vec(), Object::Ref(m));
+        Stream::from_raw(d, jpeg.clone())
+    });
+    let (_, rgba) = exported_rgba(&doc);
+    assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] <= 6 && p[1] >= 249 && p[2] >= 249), "{:?}", &rgba[..4]);
+}
+
+/// Stripping leaves everything but the Extended XMP chunks, byte for byte.
+#[test]
+fn stripping_extended_xmp_leaves_the_rest_of_the_jpeg() {
+    let plain = flat_four_component_jpeg([255, 0, 0, 0], 0);
+    let flooded = crate::upright_image::tests::with_extended_xmp_chunks(&plain, 3);
+    assert_ne!(flooded, plain);
+    // The helper puts a stray byte before the chunks, which the decoder skips: it stays.
+    assert_eq!(crate::upright_image::without_extended_xmp(&flooded), [&plain[..2], b"\0".as_slice(), &plain[2..]].concat());
 }

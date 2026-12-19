@@ -1,5 +1,5 @@
 use super::types::{Modification, Status, TrustStore};
-use super::validate::{is_doc_timestamp, validate_doc_timestamp, validate_into};
+use super::validate::{is_doc_timestamp, perms_certification, validate_doc_timestamp, validate_into};
 use super::{Arc, Dict, DigestAlg, Document, HashMap, HashSet, ObjRef, Object, SignatureInfo};
 
 /// Digests of signed byte ranges (and parsed signed revisions), kept across revalidations of
@@ -11,12 +11,56 @@ use super::{Arc, Dict, DigestAlg, Document, HashMap, HashSet, ObjRef, Object, Si
 #[derive(Debug, Default)]
 pub struct DigestCache {
     map: std::sync::Mutex<HashMap<RangeKey, Vec<u8>>>,
-    /// Signed revisions opened for change classification, by length and fingerprint.
-    revisions: std::sync::Mutex<HashMap<(usize, [u8; 32]), Document>>,
+    /// Signed revisions opened for change classification, kept within a byte budget.
+    pub(crate) revisions: std::sync::Mutex<RevisionCache>,
     /// Candidate identities only: validation still uses current bytes and current trust.
     pub(crate) discovery: std::sync::Mutex<Option<TimestampCandidates>>,
     #[cfg(test)]
     pub(crate) discovery_scans: std::sync::atomic::AtomicUsize,
+}
+
+/// How many bytes of parsed signed revisions [`DigestCache`] may keep. Each entry is a
+/// complete copy of the bytes one signature covers (a large signed document's revision can be
+/// as long as the file itself), so the budget counts bytes, not entries: 256 MiB bounds the
+/// cache on any document while leaving every realistically revisited revision cached.
+pub(crate) const REVISION_CACHE_BUDGET: usize = 256 << 20;
+
+/// The signed revisions of [`DigestCache`], evicting the oldest entry first when the byte
+/// budget runs out: validation visits signatures from the newest revision backwards, so the
+/// least recently inserted one is the least likely to be needed again.
+#[derive(Debug, Default)]
+pub(crate) struct RevisionCache {
+    pub(crate) map: HashMap<(usize, [u8; 32]), Document>,
+    /// Insertion order of the keys still in `map`.
+    pub(crate) order: std::collections::VecDeque<(usize, [u8; 32])>,
+    /// Sum of the entries' revision lengths (the first field of each key).
+    pub(crate) bytes: usize,
+}
+
+impl RevisionCache {
+    fn get(&self, key: &(usize, [u8; 32])) -> Option<Document> {
+        self.map.get(key).cloned()
+    }
+
+    pub(crate) fn remember(&mut self, key: (usize, [u8; 32]), doc: Document) {
+        // A single revision longer than the whole budget is never cached: keeping it would
+        // evict everything else and still exceed the budget.
+        if key.0 > REVISION_CACHE_BUDGET {
+            return;
+        }
+        while self.bytes + key.0 > REVISION_CACHE_BUDGET {
+            let Some(oldest) = self.order.pop_front() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.0);
+            self.map.remove(&oldest);
+        }
+        if self.map.insert(key, doc).is_none() {
+            self.bytes = self.bytes.saturating_add(key.0);
+            self.order.push_back(key);
+        }
+    }
 }
 
 /// Keep only the most recently visited source/overlay. In particular, this must not retain
@@ -63,7 +107,7 @@ fn changed_timestamp_candidates(doc: &Document, numbers: &[u32]) -> Option<Vec<O
 type RangeKey = (usize, usize, usize, DigestAlg, [u8; 32]);
 
 /// 64 KiB sampled from across `covered`, plus its length.
-fn fingerprint(covered: &[u8]) -> [u8; 32] {
+pub(crate) fn fingerprint(covered: &[u8]) -> [u8; 32] {
     let mut parts: Vec<&[u8]> = (0..64)
         .map(|i| {
             let at = covered.len().saturating_sub(1024) * i / 63;
@@ -136,15 +180,12 @@ impl DigestCache {
     /// opened with is neither needed again nor kept here (#1808).
     pub(super) fn revision(&self, doc: &Document, bytes: &[u8], end: usize) -> Option<Document> {
         let key = (end, fingerprint(&bytes[..end]));
-        if let Some(d) = self.revisions.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if let Some(d) = self.revisions.lock().ok().and_then(|m| m.get(&key)) {
             return Some(d);
         }
         let d = doc.open_with_same_credentials(Arc::new(bytes[..end].to_vec())).ok()?;
         if let Ok(mut m) = self.revisions.lock() {
-            if m.len() > 8 {
-                m.clear();
-            }
-            m.insert(key, d.clone());
+            m.remember(key, d.clone());
         }
         Some(d)
     }
@@ -185,6 +226,20 @@ pub(super) struct Field {
 }
 
 impl Field {
+    /// The field's ReadOnly flag (`/Ff` bit 1, inheritable from its ancestors).
+    pub(super) fn read_only(&self, doc: &Document) -> bool {
+        let mut d = self.dict.clone();
+        for _ in 0..64 {
+            if let Some(ff) = d.get(b"Ff").map(|f| doc.resolve(f)).and_then(|f| f.as_int()) {
+                return ff & 1 != 0;
+            }
+            let Some(parent) = d.get(b"Parent").map(|p| doc.resolve(p)).and_then(|p| p.as_dict().cloned()) else { return false };
+            d = parent;
+        }
+        // a chain too deep to read to its end: refuse (a ReadOnly bit may sit past the limit)
+        true
+    }
+
     /// The signature dictionary in /V. A field without one is unsigned, whether /V is missing,
     /// null or not a dictionary.
     pub(super) fn signature(&self, doc: &Document) -> Option<Dict> {
@@ -198,6 +253,13 @@ impl Field {
     }
 }
 
+/// Deepest field hierarchy `sig_fields` follows; fields below it are not listed.
+const MAX_FIELD_DEPTH: usize = 64;
+
+/// Bytes of qualified field names `sig_fields` builds for one document. Each name repeats its
+/// ancestors', so a long chain would otherwise cost the square of its length.
+const MAX_FIELD_NAME_BYTES: usize = 32 << 20;
+
 /// Every signature field, depth first in `/Fields` order.
 pub(super) fn sig_fields(doc: &Document) -> Vec<Field> {
     let mut out = Vec::new();
@@ -207,8 +269,12 @@ pub(super) fn sig_fields(doc: &Document) -> Vec<Field> {
     };
     let Some(fields) = af.get(b"Fields").map(|f| doc.resolve(f)).and_then(|f| f.as_array().cloned()) else { return out };
     let mut seen = HashSet::new();
-    let mut stack: Vec<(Object, String, Option<Vec<u8>>)> = fields.into_iter().rev().map(|f| (f, String::new(), None)).collect();
-    while let Some((o, prefix, inherited_ft)) = stack.pop() {
+    let mut stack: Vec<(Object, String, Option<Vec<u8>>, usize)> = fields.into_iter().rev().map(|f| (f, String::new(), None, 0)).collect();
+    let mut name_bytes = 0usize;
+    while let Some((o, prefix, inherited_ft, depth)) = stack.pop() {
+        if depth > MAX_FIELD_DEPTH {
+            continue;
+        }
         if let Some(r) = o.as_ref()
             && !seen.insert(r)
         {
@@ -223,12 +289,23 @@ pub(super) fn sig_fields(doc: &Document) -> Vec<Field> {
         };
         let ft = d.name(b"FT").map(<[u8]>::to_vec).or(inherited_ft);
         let kids: Vec<Object> = d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()).unwrap_or_default();
-        // Kids with a /T are fields; others are this field's widgets.
-        let (sub, widgets): (Vec<Object>, Vec<Object>) = kids.into_iter().partition(|k| doc.resolve(k).as_dict().is_some_and(|kd| kd.contains(b"T")));
-        for k in sub.into_iter().rev() {
-            stack.push((k, name.clone(), ft.clone()));
+        // Kids with a /T are fields; others are this field's widgets. A kid that names its own
+        // /FT /Sig and holds a signature value is a field of its own, named or not: its
+        // signature must not be taken for a widget's.
+        let (sub, widgets): (Vec<Object>, Vec<Object>) = kids
+            .into_iter()
+            .partition(|k| doc.resolve(k).as_dict().is_some_and(|kd| kd.contains(b"T") || (kd.name(b"FT") == Some(b"Sig") && kd.contains(b"V"))));
+        // this name, and the clone of it each queued sub-field is about to hold
+        name_bytes = name_bytes.saturating_add(name.len().saturating_mul(sub.len() + 1));
+        if name_bytes > MAX_FIELD_NAME_BYTES {
+            break;
         }
-        if ft.as_deref() == Some(b"Sig") && part.is_some() {
+        for k in sub.into_iter().rev() {
+            stack.push((k, name.clone(), ft.clone(), depth + 1));
+        }
+        // A signature field is a signature field whatever its /T says: one without a name keeps
+        // its parent's (which may be empty).
+        if ft.as_deref() == Some(b"Sig") {
             let mut ws: Vec<(Option<ObjRef>, Dict)> =
                 widgets.iter().filter_map(|w| doc.resolve(w).as_dict().cloned().map(|wd| (w.as_ref(), wd))).collect();
             if d.name(b"Subtype") == Some(b"Widget") {
@@ -257,6 +334,39 @@ pub(super) fn nums(doc: &Document, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
     doc.resolve(d.get(key)?).as_array().map(|a| a.iter().filter_map(|x| doc.resolve(x).as_f64()).collect())
 }
 
+/// A listing entry for a signature that is not the value of any field (a standalone document
+/// timestamp, or a certification signature the catalog alone names): `field` names its role,
+/// and there is no widget to show it in.
+fn fieldless_info(field: &str, doc_timestamp: bool) -> SignatureInfo {
+    SignatureInfo {
+        field: field.to_string(),
+        signed: true,
+        page: None,
+        rect: None,
+        visible: false,
+        signer: None,
+        certificate: None,
+        chain: Vec::new(),
+        date: None,
+        signing_time: None,
+        reason: None,
+        location: None,
+        contact: None,
+        sub_filter: None,
+        doc_timestamp,
+        certify: None,
+        revision: 0,
+        signed_len: 0,
+        digest: None,
+        algorithm: None,
+        timestamp: false,
+        timestamp_time: None,
+        status: Status::Unknown,
+        modification: Modification::None,
+        details: Vec::new(),
+    }
+}
+
 /// List and validate every signature field. `bytes` is the file as stored (the ranges index it).
 pub fn list(doc: &Document, bytes: &[u8], trust: &TrustStore) -> Vec<SignatureInfo> {
     list_cached(doc, bytes, trust, &DigestCache::default())
@@ -268,6 +378,10 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
     let pages = annot_pages(doc);
     let mut out = Vec::new();
     let mut field_values: HashSet<ObjRef> = HashSet::new();
+    let mut value_dicts: Vec<Dict> = Vec::new();
+    // Fields that name one signature value are judged once: validation does not depend on the
+    // field, and repeating it per field would repeat the digest, chain and evidence work.
+    let mut judged: HashMap<ObjRef, SignatureInfo> = HashMap::new();
     for f in sig_fields(doc) {
         if let Some(v_ref) = f.dict.get(b"V").and_then(Object::as_ref) {
             field_values.insert(v_ref);
@@ -283,6 +397,9 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
         let flags = widget.and_then(|(_, w)| w.get(b"F")).and_then(|o| doc.resolve(o).as_int()).unwrap_or(0);
         let visible = rect.is_some_and(|r| r[2] - r[0] > 0.5 && r[3] - r[1] > 0.5) && flags & (2 | 32) == 0;
         let v = f.signature(doc);
+        if let Some(v) = &v {
+            value_dicts.push(v.clone());
+        }
         let mut info = SignatureInfo {
             field: f.name.clone(),
             signed: v.is_some(),
@@ -310,9 +427,31 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
             modification: Modification::None,
             details: Vec::new(),
         };
+        let shared = f.dict.get(b"V").and_then(Object::as_ref).filter(|_| v.is_some());
+        if let Some(first) = shared.and_then(|r| judged.get(&r)) {
+            let own =
+                SignatureInfo { field: info.field, signed: info.signed, page: info.page, rect: info.rect, visible: info.visible, ..first.clone() };
+            out.push(own);
+            continue;
+        }
         if let Some(v) = v {
             validate_into(doc, bytes, trust, &v, &mut info, cache);
         }
+        if let Some(r) = shared {
+            judged.insert(r, info.clone());
+        }
+        out.push(info);
+    }
+    // A certification signature the catalog names in `/Perms /DocMDP` but no field holds
+    // (ISO 32000-2 §12.8.2.2): it is a signature of the document all the same, and the
+    // certification it carries is what bounds the edits that follow it.
+    if let Some((r, v)) = perms_certification(doc)
+        && !r.is_some_and(|r| field_values.contains(&r))
+        && !value_dicts.contains(&v)
+    {
+        field_values.extend(r);
+        let mut info = fieldless_info("Certification", false);
+        validate_into(doc, bytes, trust, &v, &mut info, cache);
         out.push(info);
     }
     // Standalone document timestamps (ISO 32000-2 §12.8.2.2) live outside AcroForm fields.
@@ -326,33 +465,9 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
         if !is_document_timestamp(&o) {
             continue;
         }
-        let mut info = SignatureInfo {
-            field: "DocumentTimestamp".to_string(),
-            signed: true,
-            page: None,
-            rect: None,
-            visible: false,
-            signer: None,
-            certificate: None,
-            chain: Vec::new(),
-            date: None,
-            signing_time: None,
-            reason: None,
-            location: None,
-            contact: None,
-            sub_filter: Some("ETSI.RFC3161".to_string()),
-            doc_timestamp: true,
-            certify: None,
-            revision: 0,
-            signed_len: 0,
-            digest: None,
-            algorithm: None,
-            timestamp: true,
-            timestamp_time: None,
-            status: Status::Unknown,
-            modification: Modification::None,
-            details: Vec::new(),
-        };
+        let mut info = fieldless_info("DocumentTimestamp", true);
+        info.sub_filter = Some("ETSI.RFC3161".to_string());
+        info.timestamp = true;
         validate_doc_timestamp(doc, bytes, d, &mut info, cache, trust);
         out.push(info);
     }
@@ -372,4 +487,36 @@ pub(super) fn mk_rotation(doc: &Document, widget: &Dict) -> i64 {
         .and_then(|mk| mk.as_dict().and_then(|mk| mk.get(b"R")).map(|r| doc.resolve(r)))
         .and_then(|r| r.as_int().or_else(|| r.as_f64().filter(|v| v.is_finite() && v.abs() <= 1.0e6).map(|v| v.round() as i64)));
     r.map(|r| r.rem_euclid(360)).filter(|q| matches!(q, 90 | 180 | 270)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    /// A field whose `/Parent` chain is `depth` dictionaries long, the topmost holding `ff`.
+    fn field(doc: &mut Document, depth: usize, ff: Option<i64>) -> Field {
+        let mut top = Dict::new();
+        if let Some(ff) = ff {
+            top.set(b"Ff".to_vec(), Object::Int(ff));
+        }
+        let mut parent = doc.add(Object::Dict(top));
+        for _ in 1..depth {
+            let mut d = Dict::new();
+            d.set(b"Parent".to_vec(), Object::Ref(parent));
+            parent = doc.add(Object::Dict(d));
+        }
+        let mut leaf = Dict::new();
+        leaf.set(b"Parent".to_vec(), Object::Ref(parent));
+        Field { name: "f".into(), r: None, dict: leaf, widgets: Vec::new() }
+    }
+
+    #[test]
+    fn a_chain_too_deep_to_read_is_read_only() {
+        let mut doc = Document::new_empty();
+        assert!(field(&mut doc, 3, Some(1)).read_only(&doc));
+        assert!(!field(&mut doc, 3, Some(0)).read_only(&doc));
+        assert!(!field(&mut doc, 3, None).read_only(&doc), "a short chain with no flags is writable");
+        // the flag sits past the 64 dictionaries read: refused, not signed
+        assert!(field(&mut doc, 80, Some(1)).read_only(&doc));
+    }
 }

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{Args, Automation, Content, DEFAULT_DPI, MAX_DPI, Result, ToolError, encode_png, failed};
 
 /// Author used when a tool call names none.
-pub(crate) const DEFAULT_AUTHOR: &str = "PdfCraft";
+pub(crate) const DEFAULT_AUTHOR: &str = "PDF Forge";
 /// The largest side of a stamp's box, in points: the largest page PDF allows (ISO 32000-2 Annex C).
 const MAX_STAMP_SIDE: f64 = 14_400.0;
 
@@ -131,7 +131,11 @@ impl Automation {
         let [w, h] = preview.image.size();
         let layer = a.opt_str("layer")?.unwrap_or("background");
         let image = match layer {
-            "image" => Content::Png { data: preview.image.bytes().as_ref().clone(), width: w as u32, height: h as u32 },
+            "image" => {
+                // The signature's artwork on its own is an image taken out of the document.
+                doc.check_copying().map_err(failed)?;
+                Content::Png { data: preview.image.bytes().as_ref().clone(), width: w as u32, height: h as u32 }
+            }
             "background" => {
                 let out = preview.render_background((dpi / 72.0) as f32).map_err(failed)?;
                 Content::Png { data: encode_png(out.width, out.height, &out.rgba)?, width: out.width, height: out.height }

@@ -38,6 +38,7 @@ impl Document {
             new_id: false,
             out_security: None,
             out_encrypt_num: None,
+            alloc_error: None,
         };
         let mut pages = Dict::new();
         pages.set(b"Type".to_vec(), Object::name("Pages"));
@@ -125,6 +126,7 @@ impl Document {
             new_id: false,
             out_security: None,
             out_encrypt_num: None,
+            alloc_error: None,
         };
         let mut log = Vec::new();
         if headerless {
@@ -196,7 +198,7 @@ impl Document {
             self.trailer.remove(b"Encrypt");
             return Ok(());
         };
-        let params = crate::security::encrypt_dict(self, &dict);
+        let params = crate::security::encrypt_dict(self, &dict)?;
         let id0 = self.first_id();
         // Read here, while nothing is decrypted yet.
         let members = self.encryption_members(enc);

@@ -25,3 +25,30 @@ fn a_form_inherits_the_text_state_of_the_page_that_draws_it() {
     let r = apply(&mut doc, None).unwrap();
     assert_eq!((r.glyphs, r.forms_rewritten), (6, 1), "{r:?}");
 }
+
+/// `1 50 Ts` raises text by 50, the operand before the operator, as the renderer reads it; the
+/// surplus `1` before it is ignored. Reading the first operand put the glyphs 49 pt too low, so a
+/// mark over the text the page shows missed it.
+#[test]
+fn surplus_text_state_operands_do_not_move_the_glyphs() {
+    let mut doc = one_page(b"BT /F1 10 Tf 1 50 Ts 10 100 Td (SECRET) Tj ET", "", vec![]);
+    assert_eq!(under(&mut doc, 0, &[SECRET_AT_10_100]), 0, "nothing is drawn at y 100");
+    let raised = [5.0, 145.0, 45.0, 160.0];
+    assert_eq!(under(&mut doc, 0, &[raised]), 6);
+    mark(&mut doc, 0, &[raised], "");
+    assert_eq!(apply(&mut doc, None).unwrap().glyphs, 6);
+    assert!(!content(&doc, 0).contains("SECRET"));
+}
+
+/// A Type 3 font whose matrix moves its glyphs up 5 pt (at 10 pt): the renderer draws the `A` at
+/// y 105–115, but the box from the matrix's scale alone put it at y 99–110, so a mark over the
+/// top of the drawn glyph neither removed it nor saw it left behind.
+#[test]
+fn a_type3_glyph_is_placed_with_its_whole_font_matrix() {
+    let font = b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0.5] /FirstChar 65 /LastChar 65 /Widths [500] /Encoding << /Differences [65 /A] >> /CharProcs << /A 8 0 R >> >>";
+    let mut doc = one_page(b"BT /T3 10 Tf 10 100 Td (A) Tj ET", "/Font << /T3 7 0 R >>", vec![font.to_vec(), stream("", b"0 0 1000 1000 re f")]);
+    let top = [5.0, 111.0, 20.0, 116.0];
+    assert_eq!(under(&mut doc, 0, &[top]), 1, "the verifier sees the drawn glyph");
+    mark(&mut doc, 0, &[top], "");
+    assert_eq!(apply(&mut doc, None).unwrap().glyphs, 1);
+}

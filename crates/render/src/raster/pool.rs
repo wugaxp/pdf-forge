@@ -1,7 +1,7 @@
 use super::{
     Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderCache, RenderConfig,
-    RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue, catch_unwind, finish,
-    panic_message, parse, render_page, take_warnings, warning_settings,
+    RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SurfaceCache, SyncSender, WorkQueue,
+    catch_unwind, finish, panic_message, parse, render_with_surface, take_warnings, warning_settings,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
@@ -210,6 +210,15 @@ impl PoolParser {
         self.retire();
     }
 
+    /// The document bytes changed: no shared parser may survive, but a parse that was merely in
+    /// flight must not become a terminal failure for the new source.
+    fn replace_source(&self) {
+        let mut state = lock(&self.state);
+        self.valid.store(false, Ordering::Release);
+        *state = ParserState::Private;
+        self.ready.notify_all();
+    }
+
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
     /// that never became ready stays failed.
@@ -222,6 +231,15 @@ impl PoolParser {
         };
         self.ready.notify_all();
     }
+}
+
+/// The document bytes and configuration a pool's workers read. Replacing this lets an edit keep
+/// the worker threads and parsed-document caches instead of spawning a new pool.
+#[derive(Clone)]
+struct Source {
+    bytes: Arc<Vec<u8>>,
+    config: RenderConfig,
+    generation: u64,
 }
 
 /// Renders pages on worker threads, most urgent request first.
@@ -241,7 +259,11 @@ pub struct RenderPool {
     wake: Mutex<Vec<SyncSender<()>>>,
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
-    bytes: Arc<Vec<u8>>,
+    /// The document the workers read; [`RenderPool::replace_bytes`] replaces it in place.
+    source: Arc<Mutex<Source>>,
+    /// The configuration the pool was created with (tests build worker settings from it).
+    /// Workers read the current one from [`Source`], which a replace updates.
+    #[cfg(test)]
     pub(super) config: RenderConfig,
     pub(super) _workers: Mutex<Vec<JoinHandle<()>>>,
     stuck_after: std::time::Duration,
@@ -262,12 +284,14 @@ impl RenderPool {
         let shared = Arc::new(Shared::default());
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
+        let source = Arc::new(Mutex::new(Source { bytes: bytes.clone(), config: config.clone(), generation: 0 }));
         let mut pool = Self {
             shared,
             wake: Mutex::new(Vec::new()),
             results,
             results_tx,
-            bytes: bytes.clone(),
+            source,
+            #[cfg(test)]
             config: config.clone(),
             _workers: Mutex::new(Vec::new()),
             stuck_after: STUCK_AFTER,
@@ -298,8 +322,8 @@ impl RenderPool {
                 (busy.len() - 1, stop)
             };
             let (wtx, wrx) = sync_channel::<()>(1);
-            let (shared, out, bytes, config) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone(), self.config.clone());
-            match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, config, shared, wrx, out, stop)) {
+            let (shared, out, source) = (self.shared.clone(), self.results_tx.clone(), self.source.clone());
+            match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker_source(id, source, shared, wrx, out, stop)) {
                 Ok(h) => {
                     lock(&self.wake).push(wtx);
                     lock(&self._workers).push(h);
@@ -316,6 +340,33 @@ impl RenderPool {
     /// A pool without worker threads: renders inside `try_recv` (the web path; also used in tests).
     pub fn new_inline(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
         Self::with_mode(bytes, 0, config, true)
+    }
+
+    /// Replace the document bytes and configuration without recreating worker threads. Workers
+    /// discard their parsed document/cache on the next request and parse the new source. The
+    /// current queue is cleared; the next `set_queue` supplies the new view's requests.
+    pub fn replace_bytes(&self, bytes: Arc<Vec<u8>>, config: RenderConfig) {
+        {
+            let mut source = lock(&self.source);
+            source.bytes = bytes.clone();
+            source.config = config.clone();
+            source.generation = source.generation.wrapping_add(1);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let obsolete = self.shared.queue.replace(Vec::new());
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.shared.queue.replace(Vec::new());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.cancel_in_flight(&obsolete);
+            // The shared parser holds the old bytes; force every worker onto its private parser,
+            // which reads the new source.
+            self.shared.parser.replace_source();
+        }
+        if let Some(inline) = &self.inline {
+            *inline.borrow_mut() = PageRenderer::new(bytes, config);
+        }
+        self.wake_workers();
     }
 
     /// `true` when rendering happens on the caller's thread (no worker threads available).
@@ -348,6 +399,11 @@ impl RenderPool {
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.cancel_in_flight(&obsolete);
         self.wake_workers();
+    }
+
+    /// Whether the pool has no desired work (it was just given new bytes, or nothing was asked).
+    pub fn queue_is_empty(&self) -> bool {
+        self.shared.queue.is_empty()
     }
 
     fn wake_workers(&self) {
@@ -517,7 +573,9 @@ pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomi
     InterpreterSettings { cancelled: Some(stop.clone()), ..config.settings() }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// [`worker_source`] over a source that never changes: the entry tests use to drive one worker
+/// directly.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn worker(
     id: usize,
     bytes: Arc<Vec<u8>>,
@@ -527,14 +585,52 @@ pub(super) fn worker(
     out: Arc<WorkQueue>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    worker_source(id, Arc::new(Mutex::new(Source { bytes, config, generation: 0 })), shared, wake, out, stop)
+}
+
+/// The publish gate's rendezvous: the test that set it has seen this request enter the worker.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn wait_test_gate(shared: &Shared, req: RenderRequest) {
+    if let Some(gate) = lock(&shared.busy_publish_gate).clone().filter(|gate| same_request(gate.request, req)) {
+        let _ = gate.entered.send(());
+        let _ = lock(&gate.release).recv();
+    }
+}
+
+/// The placeholder page for a request skipped earlier: rendering it again would stall the
+/// worker. `false` when the pool is gone.
+fn send_stuck(out: &WorkQueue, req: RenderRequest) -> bool {
+    let error = format!("page {} was skipped earlier because rendering failed or took too long", req.page + 1);
+    let page =
+        RenderedPage { request: req, width: 0, height: 0, rgba: Pixels::default(), error: Some(error), text: None, warnings: Vec::new(), millis: 0 };
+    out.send_valid(page, None).is_ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_source(
+    id: usize,
+    source: Arc<Mutex<Source>>,
+    shared: Arc<Shared>,
+    wake: Receiver<()>,
+    out: Arc<WorkQueue>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
     let warnings = Arc::new(Mutex::new(Vec::new()));
-    // A local cell keeps Pdf borrows used by RenderCache stable. Drop both on an
-    // epoch change/panic before publishing an error or taking another request.
+    // A local cell keeps Pdf borrows used by RenderCache stable. Drop both on a
+    // source-generation change/panic before publishing an error or taking another request.
     loop {
         let reset_result = {
             let parsed = std::cell::OnceCell::new();
+            let mut surfaces = SurfaceCache::new();
             loop {
-                if parsed.get().is_some_and(|(_, _, shared_generation)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
+                let (bytes, config, generation) = {
+                    let source = lock(&source);
+                    (source.bytes.clone(), source.config.clone(), source.generation)
+                };
+                if parsed.get().is_some_and(|(_, _, _, parsed_generation)| *parsed_generation != generation) {
+                    break None;
+                }
+                if parsed.get().is_some_and(|(_, _, shared_generation, _)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
                     break None;
                 }
                 let next = shared.queue.pop();
@@ -547,26 +643,18 @@ pub(super) fn worker(
                 if shared.queue.cancel_obsolete(req) {
                     continue;
                 }
-                #[cfg(all(test, not(target_arch = "wasm32")))]
-                if let Some(gate) = lock(&shared.busy_publish_gate).clone().filter(|gate| same_request(gate.request, req)) {
-                    let _ = gate.entered.send(());
-                    let _ = lock(&gate.release).recv();
+                // The source may have been replaced between reading its generation and taking
+                // this request; do not render the old bytes for the new view.
+                if lock(&source).generation != generation {
+                    shared.queue.retry(req);
+                    break None;
                 }
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                wait_test_gate(&shared, req);
                 let request_cancelled = Arc::new(AtomicBool::new(false));
                 let request_valid = Arc::new(AtomicBool::new(true));
                 if lock(&shared.stuck).contains(&req.into()) {
-                    let error = format!("page {} was skipped earlier because rendering failed or took too long", req.page + 1);
-                    let page = RenderedPage {
-                        request: req,
-                        width: 0,
-                        height: 0,
-                        rgba: Pixels::default(),
-                        error: Some(error),
-                        text: None,
-                        warnings: Vec::new(),
-                        millis: 0,
-                    };
-                    if out.send_valid(page, None).is_err() {
+                    if !send_stuck(&out, req) {
                         return;
                     }
                     continue;
@@ -575,7 +663,7 @@ pub(super) fn worker(
                 shared.stats.record_request(req);
                 let stage = parsed.get().map_or(
                     BusyStage::Parsing,
-                    |(_, _, shared_generation)| {
+                    |(_, _, shared_generation, _)| {
                         if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private }
                     },
                 );
@@ -624,7 +712,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), shared_generation)
+                                (pdf, RenderCache::new(), shared_generation, generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -635,7 +723,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, RenderCache::new(), false)
+                                (pdf, RenderCache::new(), false, generation)
                             }
                         }
                     };
@@ -650,7 +738,7 @@ pub(super) fn worker(
                     let _ = parsed.set(init);
                 }
                 // Set just above when it was empty.
-                let Some((pdf, cache, shared_generation)) = parsed.get() else {
+                let Some((pdf, cache, shared_generation, _)) = parsed.get() else {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
@@ -718,7 +806,7 @@ pub(super) fn worker(
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, cache, &settings, &config, req),
+                        Some(pdf) => render_with_surface(pdf, cache, &settings, &config, req, &mut surfaces),
                         None => Err(("the document could not be parsed".into(), false)),
                     }
                 }))

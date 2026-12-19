@@ -60,7 +60,7 @@ pub enum RedactError {
     #[error("{0}")]
     Undrawable(String),
     #[error(
-        "page {0} has vertical-writing text while a redaction mark is pending, and PdfCraft cannot tell whether that text lies under the mark yet, so nothing was changed"
+        "page {0} has vertical-writing text, and PdfCraft cannot tell whether that text lies under a redaction mark or off the page yet, so the operation was refused"
     )]
     VerticalText(usize),
     #[error(
@@ -79,6 +79,13 @@ pub enum RedactError {
         "the document's tags can't be cleaned completely (an element written in place, or a structure tree too large or too deep to follow); the operation was refused"
     )]
     Tags,
+    /// A content stream the redaction rewrote is still named by an object that does not draw
+    /// it (an `/MCR` that could not be repointed, a name tree, a catalog key): the removed text
+    /// would reach the saved file through it. Nothing was changed.
+    #[error(
+        "an object still names a content stream the redaction rewrote without drawing it, so the removed text would stay in the saved file; the operation was refused"
+    )]
+    ReplacedStreamReachable,
     /// Objects written in place nest deeper than hidden information is followed, so its removal
     /// could not be shown complete.
     #[error("the document's objects nest too deeply to remove hidden information completely; the operation was refused")]
@@ -162,6 +169,8 @@ pub struct Report {
     pub images_restored: usize,
     pub paths_removed: usize,
     pub paths_clipped: usize,
+    /// Shadings (`sh`) whose clip could reach a mark.
+    pub shadings_removed: usize,
     pub forms_rewritten: usize,
     pub forms_removed: usize,
     pub annotations: usize,
@@ -198,6 +207,19 @@ pub(crate) fn annots_of(doc: &Document, page: &Dict) -> Vec<Object> {
     page.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default()
 }
 
+/// An annotation's `/Subtype`, resolved: it may be an indirect reference (ISO 32000-2 §7.3.10),
+/// and the audit reads it that way, so a mark it reports must not be one [`apply`] passes over.
+pub(crate) fn subtype(doc: &Document, d: &Dict) -> Option<Vec<u8>> {
+    d.get(b"Subtype").and_then(|s| doc.resolve(s).as_name().map(<[u8]>::to_vec))
+}
+
+/// The pop-up `d` names (`/Popup`), when it is one: it goes with `d`. Anything else it might name
+/// (a mark on another page, say) is left alone.
+fn named_popup(doc: &Document, d: &Dict) -> Option<ObjRef> {
+    let r = d.reference(b"Popup")?;
+    doc.get(r).as_dict().is_some_and(|p| subtype(doc, p).as_deref() == Some(b"Popup")).then_some(r)
+}
+
 /// Every annotation the pages list. Compared before and after a removal, what is no longer listed
 /// leaves the structure tree too ([`tags::drop_object_refs`]).
 pub(crate) fn listed_annotations(doc: &Document) -> HashSet<ObjRef> {
@@ -218,14 +240,14 @@ pub(crate) fn marks_checked(doc: &Document) -> (Vec<Mark>, Vec<usize>) {
             let Some(r) = a.as_ref() else {
                 // A mark written in place has no object to find, apply or remove: refuse it
                 // rather than apply the others as if it were not there.
-                if doc.resolve(&a).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Redact")) {
+                if doc.resolve(&a).as_dict().is_some_and(|d| subtype(doc, d).as_deref() == Some(b"Redact")) {
                     unreadable.push(pi);
                 }
                 continue;
             };
             let obj = doc.get(r);
             let Some(d) = obj.as_dict() else { continue };
-            if d.name(b"Subtype") != Some(b"Redact") {
+            if subtype(doc, d).as_deref() != Some(b"Redact") {
                 continue;
             }
             let quads: Vec<f64> = d
@@ -435,6 +457,25 @@ fn appearance_refs(doc: &Document, annotation: &Dict) -> Option<HashSet<ObjRef>>
     Some(references)
 }
 
+/// A removed annotation's appearance streams can be shared with a kept one on another page, which
+/// would keep a pruned pattern's cell reachable: remember them for the pattern guard
+/// ([`appearance_refs`]). Past the tracking allowance the guard just inspects every page.
+fn track_appearances(doc: &Document, annotation: &Dict, removed_appearances: &mut HashSet<ObjRef>, appearance_scan_limit: &mut bool) {
+    if *appearance_scan_limit {
+        return;
+    }
+    match appearance_refs(doc, annotation) {
+        Some(references) => {
+            removed_appearances.extend(references);
+            if removed_appearances.len() > 16_384 {
+                *appearance_scan_limit = true;
+                removed_appearances.clear();
+            }
+        }
+        None => *appearance_scan_limit = true,
+    }
+}
+
 /// [`apply`] without the copy: an error can leave `doc` part redacted.
 fn apply_to(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, RedactError> {
     let images = pdfcraft_cos::ImageBudget::new(doc);
@@ -485,23 +526,31 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         .collect::<Result<Vec<_>, _>>()?;
     report.pages = by_page.len();
     localize_resources(doc, &by_page)?;
-    let widget_owner: Vec<(ObjRef, ObjRef)> =
-        pdfcraft_forms::fields(doc).into_iter().flat_map(|f| f.widgets.iter().map(|w| (w.obj, f.obj)).collect::<Vec<_>>()).collect();
+    let fields = pdfcraft_forms::fields(doc);
+    let widget_owner: HashMap<ObjRef, ObjRef> = fields.iter().flat_map(|f| f.widgets.iter().map(|w| (w.obj, f.obj))).collect();
+    let field_objects: HashSet<ObjRef> = fields.iter().map(|f| f.obj).collect();
     let listed_before = listed_annotations(doc);
+    // Page objects only; their dictionaries are read once per page below. Rebuilding the page
+    // tree inside the loop made redacting many pages O(P²).
+    let page_objects: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
     let mut applying = Applying {
         report,
         doomed_fields: Vec::new(),
         doomed_xobjects: Vec::new(),
         retired_properties: Vec::new(),
         widget_owner,
+        replaced_content: HashSet::new(),
         removed_everywhere: HashSet::new(),
+        inline_removed: HashSet::new(),
         images,
         removed_appearances: HashSet::new(),
         appearance_scan_limit: false,
         pruned_patterns: Vec::new(),
     };
     for &(pi, page_marks) in &groups {
-        let page = pdfcraft_model::pages(doc).swap_remove(pi);
+        let page_obj = page_objects.get(pi).copied().ok_or(RedactError::Unreadable(pi + 1))?;
+        let page_dict = doc.get(page_obj).as_dict().cloned().ok_or(RedactError::Unreadable(pi + 1))?;
+        let page = pdfcraft_model::Page { obj: page_obj, dict: page_dict };
         let rects: Vec<[f64; 4]> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
         redact_page_content(doc, &mut applying, pi, &page, &rects)?;
         remove_page_annotations(doc, &mut applying, &page, &rects, page_marks)?;
@@ -514,7 +563,9 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         doomed_fields,
         doomed_xobjects,
         retired_properties,
+        replaced_content,
         mut removed_everywhere,
+        inline_removed,
         mut images,
         mut removed_appearances,
         mut appearance_scan_limit,
@@ -522,68 +573,139 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         ..
     } = applying;
 
-    // 2b. Replies and pop-ups of a removed annotation can be listed on another page than their
-    // parent: their `/IRT` or `/Parent` would keep the removed comment reachable.
+    // 2b. Replies (`/IRT`, ISO 32000-2 §12.5.6.2) to a removed annotation, and pop-ups (or any
+    // kid) of one, can be listed on another page than their parent: their `/IRT` or `/Parent`
+    // would keep the removed comment — and the QuadPoints of the redacted words — in the file.
+    // One index of who answers whom, then a single propagation over it reaches the same set as
+    // re-reading every page's `/Annots` until nothing grows. An entry written in place (a
+    // dictionary in `/Annots`, not a reference) is judged in that same propagation: it has no
+    // reference to remove elsewhere, and the pop-up it names has.
+    let mut answers: HashMap<ObjRef, Vec<(ObjRef, bool)>> = HashMap::new();
+    let mut listed: Vec<(ObjRef, Vec<Object>)> = Vec::new();
+    /// What decides an entry written in place's fate in the propagation, read once.
+    struct Inline {
+        page: usize,
+        at: usize,
+        reply: bool,
+        irt: Option<ObjRef>,
+        parent: Option<ObjRef>,
+        popup: Option<ObjRef>,
+        gone: bool,
+    }
+    let mut inline: Vec<Inline> = Vec::new();
+    for p in pdfcraft_model::pages(doc) {
+        let annots = annots_of(doc, &p.dict);
+        let page = listed.len();
+        for (at, a) in annots.iter().enumerate() {
+            let obj = doc.resolve(a);
+            let Some(d) = obj.as_dict() else { continue };
+            let reply = subtype(doc, d).as_deref() != Some(b"Widget");
+            let irt = d.reference(b"IRT");
+            let parent = d.reference(b"Parent");
+            match a.as_ref() {
+                Some(r) => {
+                    if reply && let Some(irt) = irt {
+                        answers.entry(irt).or_default().push((r, true));
+                    }
+                    if let Some(parent) = parent {
+                        answers.entry(parent).or_default().push((r, false));
+                    }
+                }
+                None => inline.push(Inline { page, at, reply, irt, parent, popup: named_popup(doc, d), gone: inline_removed.contains(&(p.obj, at)) }),
+            }
+        }
+        listed.push((p.obj, annots));
+    }
+    let mut queue: Vec<ObjRef> = removed_everywhere.iter().copied().collect();
+    // (a reply is counted once, by whichever link reaches it: one with both `/IRT` and `/Parent`
+    // is a reply however the walk orders them)
+    let (mut reached, mut counted) = (HashSet::new(), HashSet::new());
     loop {
-        let mut grew = false;
-        for p in pdfcraft_model::pages(doc) {
-            let annots = annots_of(doc, &p.dict);
-            let mut kept = Vec::with_capacity(annots.len());
-            for a in &annots {
-                let Some(r) = a.as_ref() else {
-                    kept.push(a.clone());
-                    continue;
-                };
-                let obj = doc.get(r);
-                let Some(d) = obj.as_dict() else {
-                    kept.push(a.clone());
-                    continue;
-                };
-                let is_reply =
-                    d.get(b"IRT").and_then(Object::as_ref).is_some_and(|x| removed_everywhere.contains(&x)) && d.name(b"Subtype") != Some(b"Widget");
-                let is_popup = d.get(b"Parent").and_then(Object::as_ref).is_some_and(|x| removed_everywhere.contains(&x));
-                if removed_everywhere.contains(&r) || is_reply || is_popup {
+        while let Some(r) = queue.pop() {
+            for &(d, reply) in answers.get(&r).into_iter().flatten() {
+                if removed_everywhere.insert(d) {
+                    reached.insert(d);
                     // A reply or pop-up removed here can share its appearance with an annotation
                     // that stays on an unselected page, like one removed under a mark: the
                     // all-pages pattern check must see it.
-                    if !appearance_scan_limit {
-                        match appearance_refs(doc, d) {
-                            Some(references) => removed_appearances.extend(references),
-                            None => appearance_scan_limit = true,
-                        }
-                        if removed_appearances.len() > 16_384 {
-                            appearance_scan_limit = true;
-                            removed_appearances.clear();
-                        }
+                    if let Some(dict) = doc.get(d).as_dict() {
+                        track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
                     }
-                    if removed_everywhere.insert(r) {
-                        grew = true;
-                        if is_reply {
-                            report.annotations += 1;
-                        }
-                    }
-                } else {
-                    kept.push(a.clone());
+                    queue.push(d);
+                }
+                // A reply is counted once, by whichever link reaches it: one with both `/IRT` and
+                // `/Parent` is a reply however the walk orders them. One the marks took out was
+                // counted where it was judged.
+                if reply && reached.contains(&d) && counted.insert(d) {
+                    report.annotations += 1;
                 }
             }
-            if kept.len() != annots.len() {
-                doc.update_dict(p.obj, |d| {
-                    if kept.is_empty() {
-                        d.remove(b"Annots");
-                    } else {
-                        d.set(b"Annots".to_vec(), Object::Array(kept));
-                    }
-                })?;
+        }
+        // An entry written in place is judged when its `/IRT` or `/Parent` is known removed: one
+        // the marks took out, or one the propagation just did.
+        let mut grew = false;
+        for e in &mut inline {
+            if e.gone {
+                continue;
+            }
+            let is_reply = e.reply && e.irt.is_some_and(|x| removed_everywhere.contains(&x));
+            let is_popup = e.parent.is_some_and(|x| removed_everywhere.contains(&x));
+            if !(is_reply || is_popup) {
+                continue;
+            }
+            e.gone = true;
+            grew = true;
+            if is_reply {
+                report.annotations += 1;
+            }
+            if let Some(d) = listed[e.page].1.get(e.at).map(|o| doc.resolve(o))
+                && let Some(dict) = d.as_dict()
+            {
+                track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
+            }
+            // It has no reference to remove elsewhere; the pop-up it names has.
+            if let Some(p) = e.popup
+                && removed_everywhere.insert(p)
+            {
+                if let Some(dict) = doc.get(p).as_dict() {
+                    track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
+                }
+                queue.push(p);
+                grew = true;
             }
         }
         if !grew {
             break;
         }
     }
+    let inline_gone: HashSet<(usize, usize)> = inline.iter().filter(|e| e.gone).map(|e| (e.page, e.at)).collect();
+    for (pi, (obj, annots)) in listed.into_iter().enumerate() {
+        let before = annots.len();
+        let kept: Vec<Object> = annots
+            .into_iter()
+            .enumerate()
+            .filter(|(i, a)| match a.as_ref() {
+                Some(r) => !removed_everywhere.contains(&r),
+                None => !inline_gone.contains(&(pi, *i)),
+            })
+            .map(|(_, a)| a)
+            .collect();
+        if kept.len() != before {
+            // A page whose marks were all it had loses `/Annots` again, and an indirect array
+            // stays the one object the page points to.
+            doc.update_dict(obj, |d| {
+                if kept.is_empty() {
+                    d.remove(b"Annots");
+                } else {
+                    d.set(b"Annots".to_vec(), Object::Array(kept));
+                }
+            })?;
+        }
+    }
 
     // 3. Form fields with a widget under a mark (all their widgets go).
     for field in &doomed_fields {
-        if pdfcraft_forms::fields(doc).iter().any(|f| f.obj == *field) {
+        if field_objects.contains(field) {
             pdfcraft_forms::delete_field_object(doc, *field)?;
             report.fields += 1;
         }
@@ -616,14 +738,18 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // A removed image or form must not stay reachable through another resource dictionary (an
     // inherited or shared /Resources): a full save keeps whatever is still referenced.
     interp::unlink_doomed(doc, &doomed_xobjects, &retired_properties)?;
+    // Nothing else may name a rewritten content stream without drawing it (an `/MCR` the tags
+    // could not repoint, a name tree, a catalog key): the removed text is still in its bytes.
+    interp::check_replaced_unreachable(doc, &replaced_content)?;
     // Likewise a pruned pattern: a /Pages node above the page can still name its cell.
     interp::unlink_pruned_patterns(doc, &pruned_patterns)?;
     report.images_restored = restore_shared_jbig2(doc, &doomed_xobjects, &mut images)?;
 
     // 5. Verify: nothing readable may remain under a region.
     let mut residue = 0;
+    let verification_pages = pdfcraft_model::pages(doc);
     for &(pi, page_marks) in &groups {
-        let page = pdfcraft_model::pages(doc).swap_remove(pi);
+        let page = verification_pages.get(pi).ok_or(RedactError::Unreadable(pi + 1))?;
         let rects: Vec<[f64; 4]> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
         let mut budget = pdfcraft_cos::DecodeBudget::page();
         let (list, data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
@@ -746,8 +872,14 @@ struct Applying {
     /// The original image and form XObjects the rewrite drops or replaces, on any page.
     doomed_xobjects: Vec<ObjRef>,
     retired_properties: Vec<Object>,
-    widget_owner: Vec<(ObjRef, ObjRef)>,
+    widget_owner: HashMap<ObjRef, ObjRef>,
+    /// The content streams the rewrite replaced, on any page: nothing may keep one reachable.
+    replaced_content: HashSet<ObjRef>,
     removed_everywhere: HashSet<ObjRef>,
+    /// Entries written in place (a dictionary in `/Annots`, not a reference) that a page's marks
+    /// took out, by position in that page's `/Annots`: they have no reference for the propagation
+    /// to hold, and step 2b's rewrite drops them by position.
+    inline_removed: HashSet<(ObjRef, usize)>,
     /// What clearing images may spend, across the run's pages.
     images: pdfcraft_cos::ImageBudget,
     /// Appearance streams of the annotations removed, on any page: one shared with a kept
@@ -767,10 +899,10 @@ fn redact_page_content(
     page: &pdfcraft_model::Page,
     rects: &[[f64; 4]],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_xobjects, retired_properties, images, pruned_patterns, .. } = applying;
+    let Applying { report, doomed_xobjects, retired_properties, replaced_content, images, pruned_patterns, .. } = applying;
     // 1. Content.
     let mut budget = pdfcraft_cos::DecodeBudget::page();
-    let (list, data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
+    let (list, mut data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
     let resources = page.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
     let out = {
         let mut scope = Scope::new(rects, Mode::Apply, report, budget, images);
@@ -795,10 +927,20 @@ fn redact_page_content(
     }
     doomed_xobjects.extend_from_slice(&out.doomed);
     retired_properties.extend(out.retired_properties);
+    // The rewritten content of each stream — never re-decoded, it was just written — and the
+    // old streams it replaces. Those are swept like a replaced form's stream: nothing else
+    // may keep one reachable, its bytes still hold what was removed. The old content is joined
+    // once here, before the unchanged streams' bytes move into `new_content`.
+    let old_content = pdfcraft_content::Pieces::join(&data);
+    let mut new_content: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut replaced_streams: Vec<(ObjRef, ObjRef)> = Vec::new();
     let mut new_list = list.clone();
     let mut changed = false;
     for (i, new) in out.streams.into_iter().enumerate() {
-        let Some(bytes) = new else { continue };
+        let Some(bytes) = new else {
+            new_content.push(std::mem::take(&mut data[i]));
+            continue;
+        };
         let mut dict = match &*doc.resolve(&list[i]) {
             Object::Stream(s) => s.dict.clone(),
             _ => Dict::new(),
@@ -808,8 +950,16 @@ fn redact_page_content(
         // are redacted, keeping it would leave the redacted text in the file. The item stays
         // as plain drawn content but is no longer editable.
         dict.remove(b"PCAdded");
-        // A new object: the original may be shared with other pages.
-        new_list[i] = Object::Ref(doc.add(Object::Stream(Stream::flate(dict, &bytes))));
+        // A new object: the original may be shared with other pages. The replaced original is
+        // swept like a replaced form's stream, and nothing may name it without drawing it.
+        let replacement = doc.add(Object::Stream(Stream::flate(dict, &bytes)));
+        if let Some(original) = list[i].as_ref() {
+            doomed_xobjects.push(original);
+            replaced_content.insert(original);
+            replaced_streams.push((original, replacement));
+        }
+        new_list[i] = Object::Ref(replacement);
+        new_content.push(bytes);
         changed = true;
     }
     if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
@@ -818,49 +968,31 @@ fn redact_page_content(
             let mut xo = res.get(b"XObject").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
             // A full save keeps whatever is still referenced: unlink the originals this page no
             // longer draws so the removed image or form bytes cannot survive in the saved file.
-            let page_content: Vec<Vec<u8>> = new_list
-                .iter()
-                .map(|o| match &*doc.resolve(o) {
-                    Object::Stream(s) => s.decoded().unwrap_or_default(),
-                    _ => Vec::new(),
-                })
-                .collect();
-            interp::prune(&mut xo, &out.replaced, &page_content);
+            interp::prune(&mut xo, &out.replaced, &new_content);
             for (n, r) in &out.xobjects {
                 xo.set(n.clone(), Object::Ref(*r));
             }
             res.set(b"XObject".to_vec(), Object::Dict(xo));
         }
-        let (_, cleaned_data) = page_streams(
-            doc,
-            &{
-                let mut cleaned_page = page.dict.clone();
-                cleaned_page.set(b"Contents".to_vec(), Object::Array(new_list.clone()));
-                cleaned_page
-            },
-            pi,
-        )?;
         // A pattern this page selected but no surviving paint draws leaves its resources, so
         // its cell -- a content stream this pass does not enter -- cannot stay in the file.
         // A Type 3 glyph without resources paints with patterns nobody tracked: keep them all.
         let painted = if out.keeps_all_patterns { &out.patterns_seen } else { &out.patterns_painted };
         report.patterns_removed += interp::prune_patterns(doc, &mut res, &out.patterns_seen, painted, pruned_patterns);
-        retired_properties.extend(interp::prune_properties(doc, &mut res, &cleaned_data)?);
-        type3::prune_type3_from_resources(doc, &mut res, &cleaned_data)?;
+        retired_properties.extend(interp::prune_properties(doc, &mut res, &new_content)?);
+        type3::prune_type3_from_resources(doc, &mut res, &new_content)?;
         doc.update_dict(page.obj, |d| {
             d.set(b"Contents".to_vec(), Object::Array(new_list));
             d.set(b"Resources".to_vec(), Object::Dict(res));
         })?;
-        // Tags must not keep what the page no longer shows.
-        let after = doc.get(page.obj).as_dict().cloned().unwrap_or_default();
-        let (_, new_data) = page_streams(doc, &after, pi)?;
-        let (changed_ids, empty_ids) =
-            tags::touched(doc, &resources, pdfcraft_content::Pieces::join(&data).data(), pdfcraft_content::Pieces::join(&new_data).data());
-        report.tags += tags::clean(doc, page.obj, None, &changed_ids, &empty_ids)?;
+        // Tags must not keep what the page no longer shows, and their marked-content
+        // references follow the rewritten streams (as a form's do).
+        let (changed_ids, empty_ids) = tags::touched(doc, &resources, old_content.data(), pdfcraft_content::Pieces::join(&new_content).data());
+        report.tags += tags::clean(doc, page.obj, tags::Streams::Page(&replaced_streams), &changed_ids, &empty_ids)?;
     }
 
     for (old, new, changed, empty) in out.tag_changes {
-        report.tags += tags::clean(doc, page.obj, Some((old, new)), &changed, &empty)?;
+        report.tags += tags::clean(doc, page.obj, tags::Streams::Form(old, new), &changed, &empty)?;
     }
     Ok(())
 }
@@ -873,109 +1005,72 @@ fn remove_page_annotations(
     rects: &[[f64; 4]],
     page_marks: &[&Mark],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_fields, widget_owner, removed_everywhere, removed_appearances, appearance_scan_limit, .. } = applying;
-    // 2. Annotations: the marks, and whatever lies under them (with their pop-ups).
+    let Applying { report, doomed_fields, widget_owner, removed_everywhere, inline_removed, removed_appearances, appearance_scan_limit, .. } =
+        applying;
+    // 2. Annotations: the marks, and whatever lies under them (with their pop-ups). An entry
+    // written in place (a dictionary in `/Annots`, not a reference) is judged like any other: its
+    // `/Contents` and `/IRT` stay in the file for as long as the page lists it.
     let annots = annots_of(doc, &doc.get(page.obj).as_dict().cloned().unwrap_or_default());
-    let mut removed: Vec<ObjRef> = Vec::new();
-    for a in &annots {
-        let Some(r) = a.as_ref() else { continue };
-        let obj = doc.get(r);
+    let mut removed: HashSet<ObjRef> = HashSet::new();
+    for (i, a) in annots.iter().enumerate() {
+        let obj = doc.resolve(a);
         let Some(d) = obj.as_dict() else { continue };
-        let subtype = d.name(b"Subtype").unwrap_or(b"");
-        if subtype == b"Redact" {
-            if page_marks.iter().any(|m| m.obj == r) {
-                removed.push(r);
+        let kind = subtype(doc, d).unwrap_or_default();
+        if kind == b"Redact" {
+            // A mark written in place was refused before anything changed.
+            if let Some(r) = a.as_ref()
+                && page_marks.iter().any(|m| m.obj == r)
+            {
+                removed.insert(r);
             }
             continue;
         }
-        if subtype == b"Popup" {
+        if kind == b"Popup" {
             continue;
         }
         if rect_of(doc, d.get(b"Rect")).is_some_and(|b| rects.iter().any(|x| pdfcraft_content::overlaps(*x, b, 0.0))) {
-            removed.push(r);
-            if subtype == b"Widget" {
-                if let Some((_, field)) = widget_owner.iter().find(|(w, _)| *w == r)
-                    && !doomed_fields.contains(field)
+            match a.as_ref() {
+                Some(r) => {
+                    removed.insert(r);
+                }
+                // It has no reference to remove elsewhere; step 2b drops it by position.
+                None => {
+                    inline_removed.insert((page.obj, i));
+                    track_appearances(doc, d, removed_appearances, appearance_scan_limit);
+                }
+            }
+            // Pop-ups go with their annotation: the one it names (`/Popup`) is the only link an
+            // entry written in place can have to its pop-up.
+            if let Some(p) = named_popup(doc, d) {
+                removed.insert(p);
+            }
+            if kind == b"Widget" {
+                // A widget written in place has no reference of its own; its `/Parent` is the
+                // field, even one no referenced widget belongs to (it then has no entry in
+                // `widget_owner`). Step 3 deletes only what the form lists as a field, so any
+                // `/Parent` is safe here.
+                let owner = a.as_ref().and_then(|r| widget_owner.get(&r).copied()).or_else(|| d.reference(b"Parent"));
+                if let Some(field) = owner
+                    && !doomed_fields.contains(&field)
                 {
-                    doomed_fields.push(*field);
+                    doomed_fields.push(field);
                 }
             } else {
                 report.annotations += 1;
             }
         }
     }
-    // Replies (`/IRT`, ISO 32000-2 §12.5.6.2) to a removed annotation go too, and replies to
-    // those: a reply placed elsewhere would keep its parent — the comment and the QuadPoints
-    // of the redacted words — in the file through its `/IRT` (#2659). Each pass removes at
-    // least one more annotation of this page or stops, so it ends.
-    let replies: Vec<(ObjRef, ObjRef)> = annots
-        .iter()
-        .filter_map(Object::as_ref)
-        .filter_map(|r| {
-            let obj = doc.get(r);
-            let d = obj.as_dict()?;
-            (d.name(b"Subtype") != Some(b"Widget")).then_some(())?;
-            Some((r, d.get(b"IRT").and_then(Object::as_ref)?))
-        })
-        .collect();
-    loop {
-        let before = removed.len();
-        for (r, parent) in &replies {
-            if !removed.contains(r) && removed.contains(parent) {
-                removed.push(*r);
-                report.annotations += 1;
-            }
-        }
-        if removed.len() == before {
-            break;
-        }
-    }
-    removed_everywhere.extend(removed.iter().copied());
     // A removed annotation's appearance streams can be shared with a kept one on another page,
     // which would keep a pruned pattern's cell reachable: remember them for the pattern guard.
     for reference in &removed {
-        if *appearance_scan_limit {
-            break;
-        }
         if let Some(annotation) = doc.get(*reference).as_dict() {
-            match appearance_refs(doc, annotation) {
-                Some(references) => {
-                    removed_appearances.extend(references);
-                    if removed_appearances.len() > 16_384 {
-                        *appearance_scan_limit = true;
-                        removed_appearances.clear();
-                    }
-                }
-                None => *appearance_scan_limit = true,
-            }
+            track_appearances(doc, annotation, removed_appearances, appearance_scan_limit);
         }
     }
-    // Pop-ups dropped with their parent below count too: a reply on another page may answer one.
-    for a in &annots {
-        let Some(r) = a.as_ref() else { continue };
-        if doc.get(r).as_dict().and_then(|d| d.get(b"Parent")).and_then(Object::as_ref).is_some_and(|p| removed.contains(&p)) {
-            removed_everywhere.insert(r);
-        }
-    }
-    let kept: Vec<Object> = annots
-        .into_iter()
-        .filter(|a| {
-            let Some(r) = a.as_ref() else { return true };
-            if removed.contains(&r) {
-                return false;
-            }
-            // Pop-ups of removed annotations go too.
-            let obj = doc.get(r);
-            !obj.as_dict().and_then(|d| d.get(b"Parent")).and_then(Object::as_ref).is_some_and(|p| removed.contains(&p))
-        })
-        .collect();
-    doc.update_dict(page.obj, |d| {
-        if kept.is_empty() {
-            d.remove(b"Annots");
-        } else {
-            d.set(b"Annots".to_vec(), Object::Array(kept));
-        }
-    })?;
+    // Replies and pop-ups of these go too, wherever they are listed (step 2b below, one
+    // propagation over every page): a reply left behind would keep its parent in the file.
+    // The `/Annots` lists are rewritten there once, after the propagation.
+    removed_everywhere.extend(removed.iter().copied());
     Ok(())
 }
 
@@ -999,4 +1094,17 @@ pub fn clear_marks(doc: &mut Document, pages: Option<&[usize]>) -> Result<usize,
         }
     }
     Ok(targets.len())
+}
+
+/// `o` with a chain of references followed, as a viewer follows it, to at most 16 links (so a
+/// reference cycle ends): hidden-layer state must not escape classification through one.
+pub(crate) fn resolve_chain(doc: &pdfcraft_cos::Document, o: &pdfcraft_cos::Object) -> std::sync::Arc<pdfcraft_cos::Object> {
+    let mut o = doc.resolve(o);
+    for _ in 0..16 {
+        if !matches!(*o, pdfcraft_cos::Object::Ref(_)) {
+            break;
+        }
+        o = doc.resolve(&o);
+    }
+    o
 }

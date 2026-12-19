@@ -1018,7 +1018,8 @@ fn a_document_copy_reads_in_page_order_and_stops_when_cancelled() {
     let middle = r.render(RenderRequest { page: 1, kind: RequestKind::Text, ..Default::default() }).text.unwrap();
     app.views[0].texts.insert(1, middle);
     let job = || crate::DocumentCopyJob::of(&app.views[0], app.session.get(app.views[0].id).unwrap());
-    let text = job().text(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let (text, cut) = job().text(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+    assert!(!cut, "a short document is not cut");
     assert!(text.find("Alpha").unwrap() < text.find("Bravo").unwrap() && text.find("Bravo").unwrap() < text.find("Charlie").unwrap(), "{text:?}");
     assert_eq!(job().text(&std::sync::atomic::AtomicBool::new(true)), None, "cancelled");
 }
@@ -1077,7 +1078,7 @@ fn text_layers_keep_the_selection_page() {
 }
 
 #[test]
-fn text_layers_stay_while_a_search_is_active() {
+fn text_layers_are_bounded_while_a_search_is_active() {
     let info = thumbnail_info(100);
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     v.current = 50;
@@ -1085,9 +1086,15 @@ fn text_layers_stay_while_a_search_is_active() {
     for p in 0..100 {
         v.texts.insert(p, Arc::new(PageText::default()));
     }
-    v.find = Some(Find { query: "dup".into(), case_query: "dup".into(), matches: vec![(0, 0..1)], ..Default::default() });
-    let _ = v.prepare_render_queue(&info, 1.0);
-    assert_eq!(v.texts.len(), 100, "evicting mid-search would churn the workers");
+    v.find =
+        Some(Find { query: "dup".into(), case_query: "dup".into(), matches: vec![(0, 0..1)], scanned: (0..100).collect(), ..Default::default() });
+    let queue = v.prepare_render_queue(&info, 1.0);
+    assert_eq!(v.texts.len(), 1 + 1 + MAX_CACHED_TEXT_PAGES, "visible + matched + bounded window");
+    assert!(v.texts.contains_key(&0) && v.texts.contains_key(&50));
+    assert!(
+        !queue.iter().any(|r| r.kind == pdfcraft_render::RequestKind::Text && !v.texts.contains_key(&r.page)),
+        "already scanned pages are not extracted again after eviction"
+    );
 }
 
 fn thumbnail_info(count: usize) -> DocInfo {
@@ -2416,4 +2423,166 @@ fn enhancing_a_scan_re_renders_the_page_shown() {
     app.poll_scan_clean();
     assert!(app.scan_clean_run.is_none());
     assert_eq!(app.views[i].pages.get(&0).unwrap().tag, STALE_TAG, "the old raster is re-rendered");
+}
+
+use super::find::MAX_FIND_MATCHES;
+
+/// `n` uniform 300×400 pages, so row geometry is easy to reason about.
+fn uniform_info(n: usize) -> DocInfo {
+    DocInfo {
+        pages: (0..n)
+            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn visible_candidates_cover_only_the_rows_near_the_viewport() {
+    let info = uniform_info(400);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    let layout = v.page_layout(&info, 400.0, 1.0, 0);
+    assert_eq!(layout.rects.len(), 400);
+    assert_eq!(layout.rows.len(), 400, "one row per page in single-file layout");
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0));
+    // A viewport in the middle: the candidates are a bounded, contiguous run around the
+    // rows in view, never the document's every page.
+    let candidates = visible_candidates(&layout, viewport.translate(vec2(0.0, 3000.0)), 1.0);
+    assert!(candidates.len() < 20, "{} candidates for 400 pages", candidates.len());
+    assert!(candidates.windows(2).all(|w| w[1] == w[0] + 1), "the candidates are contiguous");
+    assert!(!candidates.contains(&0), "the first page is far above");
+    assert!(!candidates.contains(&399), "the last page is far below");
+    // The row at the viewport's top edge is among them.
+    let at_top = layout.rows.partition_point(|(_, _, band)| band.bottom() <= 3000.0).min(399);
+    assert!(candidates.contains(&at_top));
+    // Scrolled to the top, the first pages are candidates and the last are not; at the
+    // bottom the other way round.
+    let top = visible_candidates(&layout, viewport, 1.0);
+    assert!(top.contains(&0));
+    assert!(!top.contains(&399));
+    let bottom = visible_candidates(&layout, viewport.translate(vec2(0.0, layout.content_h - 600.0)), 1.0);
+    assert!(bottom.contains(&399));
+    assert!(!bottom.contains(&0));
+    // An empty document gives none.
+    let empty = Layout { rects: Vec::new(), rows: Vec::new(), content_h: 0.0 };
+    assert!(visible_candidates(&empty, viewport, 1.0).is_empty());
+}
+
+#[test]
+fn two_up_rows_cover_their_pages() {
+    let info = thumbnail_info(5);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.set_layout(PageLayout::TwoUp);
+    v.cover = true;
+    let layout = v.page_layout(&info, 400.0, 1.0, 0);
+    // With a cover page: [0], [1, 2], [3, 4].
+    assert_eq!(layout.rows.iter().map(|(a, b, _)| b - a).collect::<Vec<_>>(), vec![1, 2, 2]);
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, layout.rows[1].2.height()));
+    let seen = visible_candidates(&layout, viewport.translate(vec2(0.0, layout.rows[1].2.top())), 1.0);
+    assert!(seen.contains(&1) && seen.contains(&2), "the second spread's pages, both of them");
+    // The whole run is bounded: at most the spreads in view plus their prefetch margin.
+    assert!(seen.len() <= 5);
+}
+
+#[test]
+fn the_page_layout_is_cached_until_what_it_depends_on_changes() {
+    let info = thumbnail_info(4);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    let first = v.page_layout(&info, 400.0, 1.0, 7);
+    let again = v.page_layout(&info, 400.0, 1.0, 7);
+    assert!(std::sync::Arc::ptr_eq(&first, &again), "an unchanged document and view keep the layout");
+    // A new generation (an edit, a save, a reload) rebuilds it, as does a new content width.
+    let re_laid = v.page_layout(&info, 400.0, 1.0, 8);
+    assert!(!std::sync::Arc::ptr_eq(&first, &re_laid));
+    let wider = v.page_layout(&info, 800.0, 1.0, 8);
+    assert!(!std::sync::Arc::ptr_eq(&re_laid, &wider));
+    // So does a new layout.
+    v.set_layout(PageLayout::TwoUp);
+    let two_up = v.page_layout(&info, 800.0, 1.0, 8);
+    assert_eq!(two_up.rows.len(), 2, "two pages per row");
+}
+
+/// A page whose text is `words` words "page", as the text layer reads it.
+fn word_page(words: usize) -> PageText {
+    let mut t = PageText::default();
+    for w in 0..words {
+        for (k, ch) in "page".chars().enumerate() {
+            t.glyphs.push(pdfcraft_render::TextGlyph {
+                text: ch.to_string(),
+                rect: [((w * 5 + k) as f32) * 10.0, 20.0, ((w * 5 + k) as f32) * 10.0 + 8.0, 30.0],
+                quad: [[0.0, 0.0]; 4],
+                direction: [1.0, 0.0],
+            });
+            t.line_of.push(0);
+            t.space_before.push(k == 0 && w > 0);
+        }
+    }
+    t
+}
+
+/// A broad query can match every word of a document. The list is kept bounded in document
+/// order and says there are more, instead of growing without end (and pinning every matched
+/// page's text for as long as the search runs).
+#[test]
+fn a_broad_search_keeps_the_first_matches_and_says_there_are_more() {
+    let mut v = view(2, PageLayout::Single, true);
+    v.texts.insert(0, word_page(12_000).into());
+    v.open_find();
+    v.find.as_mut().unwrap().query = "page".into();
+    v.rerun_find();
+    let f = v.find.as_ref().unwrap();
+    assert_eq!(f.matches.len(), MAX_FIND_MATCHES);
+    assert!(f.truncated, "the count says the search found more");
+    assert!(f.matches.iter().all(|(p, _)| *p == 0));
+}
+
+/// An edit during a search: the changed page's matches describe text that is gone. They go
+/// with its text, the page is searched again when its new text is read, and what the search
+/// has scanned follows. A change to the whole document starts the search over.
+#[test]
+fn editing_a_page_during_a_search_rescans_it() {
+    let mut v = view(3, PageLayout::Single, true);
+    for p in 0..3 {
+        v.texts.insert(p, word_page(2).into());
+    }
+    v.open_find();
+    v.find.as_mut().unwrap().query = "page".into();
+    v.rerun_find();
+    let f = v.find.as_ref().unwrap();
+    assert_eq!(f.matches.len(), 6);
+    assert_eq!(f.scanned, HashSet::from([0, 1, 2]));
+    v.page_changed(1);
+    let f = v.find.as_ref().unwrap();
+    assert!(f.matches.iter().all(|(p, _)| *p != 1), "the changed page's matches are gone");
+    assert!(!f.scanned.contains(&1), "and the page is searched again");
+    assert_eq!(f.matches.len(), 4);
+    // Its new text is read, searched, and counted as scanned again.
+    v.texts.insert(1, word_page(3).into());
+    v.refresh_find_page(1);
+    let f = v.find.as_ref().unwrap();
+    assert_eq!(f.matches.iter().filter(|(p, _)| *p == 1).count(), 3);
+    assert!(f.scanned.contains(&1));
+    v.invalidate_content();
+    let f = v.find.as_ref().unwrap();
+    assert!(f.matches.is_empty() && f.scanned.is_empty() && !f.truncated, "every page is searched again");
+}
+
+/// The search's progress is what it has scanned, not the text cache: the cache gives pages up
+/// again while the search goes on, and progress must not go backwards because of it.
+#[test]
+fn search_progress_survives_text_eviction() {
+    let info = thumbnail_info(100);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.current = 50;
+    v.frame_visible = HashSet::from([50, 51]);
+    for p in 0..100 {
+        v.texts.insert(p, if p < 3 { word_page(1).into() } else { PageText::default().into() });
+    }
+    v.open_find();
+    v.find.as_mut().unwrap().query = "page".into();
+    v.rerun_find();
+    assert_eq!(v.find.as_ref().unwrap().scanned.len(), 100);
+    let _ = v.prepare_render_queue(&info, 1.0);
+    assert!(v.texts.len() < 100, "far pages' text goes");
+    assert_eq!(v.find.as_ref().unwrap().scanned.len(), 100, "progress does not go backwards");
 }

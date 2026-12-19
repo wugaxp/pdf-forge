@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pdfcraft_content::Pieces;
-use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object};
+use pdfcraft_cos::{CosError, DecodeBudget, Dict, Document, ObjRef, Object};
 
 use crate::{RedactError, page_streams};
 
@@ -130,12 +130,37 @@ struct UsedInGlyphs {
     properties: HashSet<Vec<u8>>,
 }
 
+impl UsedInGlyphs {
+    fn merge(&mut self, other: &UsedInGlyphs) {
+        self.xobjects.extend(other.xobjects.iter().cloned());
+        self.colorspaces.extend(other.colorspaces.iter().cloned());
+        self.patterns.extend(other.patterns.iter().cloned());
+        self.shadings.extend(other.shadings.iter().cloned());
+        self.extgstates.extend(other.extgstates.iter().cloned());
+        self.fonts.extend(other.fonts.iter().cloned());
+        self.properties.extend(other.properties.iter().cloned());
+    }
+}
+
+/// What one Type 3 cleanup reads of glyph programs: the resource names each indirect program
+/// uses, read once however many fonts share it, and one decoding allowance for all of them.
+struct GlyphReads {
+    used: HashMap<ObjRef, UsedInGlyphs>,
+    budget: DecodeBudget,
+}
+
 fn collect_used_resources_in_stream(data: &[u8], used: &mut UsedInGlyphs) -> Result<(), CosError> {
     let parsed = pdfcraft_content::parse(data);
     if parsed.skipped > 0 {
         return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect glyph stream syntax".into() });
     }
-    for op in parsed.ops {
+    parsed.ops.iter().for_each(|op| record_used(op, used));
+    Ok(())
+}
+
+/// Record the resource name `op` uses, if any.
+fn record_used(op: &pdfcraft_content::Op, used: &mut UsedInGlyphs) {
+    {
         match op.op.as_slice() {
             b"Do" => {
                 if let Some(n) = op.last_name() {
@@ -174,6 +199,51 @@ fn collect_used_resources_in_stream(data: &[u8], used: &mut UsedInGlyphs) -> Res
             }
             _ => {}
         }
+    }
+}
+
+/// Prune the own `/Resources` of every Form a Type 3 font's (already pruned) resources still
+/// list, and of the Forms those list in turn, to the names each Form's content uses. A Form a
+/// surviving glyph draws may name, unused, an image only a removed glyph drew; that entry would
+/// keep the image in the file. Pruning only unused entries is safe for a shared Form: no drawer
+/// of it can use a name its content doesn't. Fails closed when a Form can't be read.
+fn prune_font_forms(doc: &mut Document, font_res: &Dict) -> Result<(), CosError> {
+    let mut pending: Vec<(ObjRef, usize)> = res_dict(doc, font_res, b"XObject").iter().filter_map(|(_, v)| v.as_ref()).map(|r| (r, 0)).collect();
+    let mut seen = HashSet::new();
+    while let Some((form_ref, depth)) = pending.pop() {
+        if !seen.insert(form_ref) {
+            continue;
+        }
+        if depth > MAX_DEPTH || seen.len() > MAX_HOLDERS {
+            return Err(CosError::Syntax { offset: 0, detail: "redaction could not establish safe Type 3 font cleanup: forms nest too deep".into() });
+        }
+        let Object::Stream(form) = &*doc.get(form_ref) else { continue };
+        if form.dict.name(b"Subtype") != Some(b"Form") {
+            continue;
+        }
+        // A Form without resources of its own (no key, or `null`) draws through its caller's,
+        // which were pruned already. Any other value that isn't a dictionary may still reference
+        // what a removed glyph drew, and can't be pruned: fail closed.
+        let mut res = match form.dict.get(b"Resources").map(|r| doc.resolve(r)) {
+            None => continue,
+            Some(r) if matches!(*r, Object::Null) => continue,
+            Some(r) => match r.as_dict() {
+                Some(d) => d.clone(),
+                None => {
+                    return Err(CosError::Syntax {
+                        offset: 0,
+                        detail: "redaction could not establish safe Type 3 font cleanup: a form's /Resources is not a dictionary".into(),
+                    });
+                }
+            },
+        };
+        let data = form.decoded()?;
+        let mut used = UsedInGlyphs::default();
+        crate::interp::resource_ops(doc, &res, std::slice::from_ref(&data))?.iter().for_each(|op| record_used(op, &mut used));
+        if prune_type3_font_resources(doc, &mut res, &used) {
+            doc.update_dict(form_ref, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
+        }
+        pending.extend(res_dict(doc, &res, b"XObject").iter().filter_map(|(_, v)| v.as_ref()).map(|r| (r, depth + 1)));
     }
     Ok(())
 }
@@ -488,9 +558,10 @@ pub(crate) fn unlink_type3(doc: &mut Document) -> Result<(), RedactError> {
     }
 
     // For each Type 3 font: unlink unused glyphs from CharProcs and prune exclusive resources.
+    let mut reads = GlyphReads { used: HashMap::new(), budget: DecodeBudget::page() };
     for (font_key, font_dict) in &type3_fonts {
         let surviving = used_glyphs.get(font_key).cloned().unwrap_or_default();
-        clean_type3_font(doc, &holders, &form_holders, font_key, font_dict, &surviving)?;
+        clean_type3_font(doc, &holders, &form_holders, font_key, font_dict, &surviving, &mut reads)?;
     }
 
     Ok(())
@@ -565,6 +636,7 @@ fn clean_type3_font(
     font_key: &FontKey,
     font_dict: &Dict,
     surviving: &HashSet<Vec<u8>>,
+    reads: &mut GlyphReads,
 ) -> Result<(), RedactError> {
     let Some(char_procs_val) = font_dict.get(b"CharProcs") else {
         return Err(CosError::Syntax { offset: 0, detail: "redaction could not establish safe Type 3 font cleanup: missing CharProcs".into() }.into());
@@ -608,6 +680,10 @@ fn clean_type3_font(
 
     let mut used_in_glyphs = UsedInGlyphs::default();
     for (_, proc_val) in char_procs.iter() {
+        if let Some(used) = proc_val.as_ref().and_then(|r| reads.used.get(&r)) {
+            used_in_glyphs.merge(used);
+            continue;
+        }
         let resolved = doc.resolve(proc_val);
         let Object::Stream(s) = &*resolved else {
             return Err(CosError::Syntax {
@@ -616,8 +692,14 @@ fn clean_type3_font(
             }
             .into());
         };
-        let data = s.decoded()?;
-        collect_used_resources_in_stream(&data, &mut used_in_glyphs)?;
+        // Past the allowance the cleanup can't be shown complete, and the redaction is refused.
+        let data = reads.budget.decode(s)?;
+        let mut used = UsedInGlyphs::default();
+        collect_used_resources_in_stream(&data, &mut used)?;
+        used_in_glyphs.merge(&used);
+        if let Some(r) = proc_val.as_ref() {
+            reads.used.insert(r, used);
+        }
     }
 
     if prune_type3_font_resources(doc, &mut f_res, &used_in_glyphs) {
@@ -631,6 +713,7 @@ fn clean_type3_font(
             }
         })?;
     }
+    prune_font_forms(doc, &f_res)?;
     Ok(())
 }
 

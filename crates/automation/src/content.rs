@@ -2,7 +2,7 @@
 //! move/resize/retype/restyle it, delete it. Geometry is in points from the top-left of the
 //! displayed page (y down), like every other tool.
 
-use pdfcraft_engine::{ADDED_CHAR_SPACING_LIMIT, AddedContent, AddedText, Edit, FontFamily, TextAlign};
+use pdfcraft_engine::{ADDED_CHAR_SPACING_LIMIT, AddedContent, AddedText, ChineseForm, Edit, FontFamily, TextAlign};
 use serde_json::{Value, json};
 
 use crate::comments::parse_color;
@@ -67,6 +67,13 @@ fn style(a: &Args, t: &mut AddedText) -> Result<()> {
         }
         t.char_spacing = c;
     }
+    if let Some(f) = a.opt_str("chinese")? {
+        t.chinese = match f.to_ascii_lowercase().as_str() {
+            "hans" | "simplified" => ChineseForm::Simplified,
+            "hant" | "traditional" => ChineseForm::Traditional,
+            other => return Err(bad(format!("unknown chinese {other:?} (hans, hant)"))),
+        };
+    }
     Ok(())
 }
 
@@ -105,6 +112,8 @@ pub(crate) fn opt_aligns(a: &Args) -> Result<Option<Vec<Option<TextAlign>>>> {
 impl Automation {
     pub(crate) fn content_list(&self, a: &Args) -> Result<Value> {
         let doc = self.doc(a)?;
+        // Stored text is the document's: left out when it doesn't allow copying, like `text_edit`.
+        let copy = doc.allows_copying();
         let mut per_page: std::collections::HashMap<usize, usize> = Default::default();
         let items: Vec<Value> = doc
             .added()
@@ -118,12 +127,18 @@ impl Automation {
                 match &it.content {
                     AddedContent::Text(t) => {
                         v["type"] = json!("text");
-                        v["text"] = json!(t.text);
+                        if copy {
+                            v["text"] = json!(t.text);
+                        }
                         v["font"] = json!(t.family.label());
                         v["size"] = json!(t.size);
                         v["bold"] = json!(t.bold);
                         v["italic"] = json!(t.italic);
                         v["char_spacing"] = json!(t.char_spacing);
+                        v["chinese"] = json!(match t.chinese {
+                            ChineseForm::Simplified => "hans",
+                            ChineseForm::Traditional => "hant",
+                        });
                     }
                     AddedContent::Image(_) => v["type"] = json!("image"),
                 }
@@ -205,8 +220,8 @@ impl Automation {
                 if a.get("text").is_some() {
                     return Err(bad("images have no text"));
                 }
-                if ["font", "size", "bold", "italic", "color", "align", "aligns", "char_spacing"].iter().any(|k| a.get(k).is_some()) {
-                    return Err(bad("font, size, bold, italic, color, align, aligns and char_spacing apply to text"));
+                if ["font", "size", "bold", "italic", "color", "align", "aligns", "char_spacing", "chinese"].iter().any(|k| a.get(k).is_some()) {
+                    return Err(bad("font, size, bold, italic, color, align, aligns, char_spacing and chinese apply to text"));
                 }
                 if let Some(deg) = a.opt_int("rotate")? {
                     if deg.rem_euclid(90) != 0 {
@@ -312,12 +327,18 @@ impl Automation {
         let doc = self.doc(a)?;
         let info = doc.info.pages.get(page).ok_or_else(|| bad("the page no longer exists"))?;
         let objects = doc.editable_objects(page).map_err(failed)?;
+        // The objects' text is the document's: left out when it doesn't allow copying.
+        let copy = doc.allows_copying();
         let items = objects
             .iter()
             .map(|o| {
                 let rect = crate::comments::rect_to_view(info, o.rect.map(|v| v as f32));
-                json!({"kind":o.target.kind.as_str(),"index":o.target.index.saturating_add(1),"type":o.content_type,
-                "rect":rect.map(|v|(f64::from(v)*100.0).round()/100.0),"text":o.text})
+                let mut v = json!({"kind":o.target.kind.as_str(),"index":o.target.index.saturating_add(1),"type":o.content_type,
+                "rect":rect.map(|v|(f64::from(v)*100.0).round()/100.0)});
+                if copy {
+                    v["text"] = json!(o.text);
+                }
+                v
             })
             .collect::<Vec<_>>();
         Ok(json!({"page":page+1,"generation":doc.edit_generation(),"count":items.len(),"objects":items}))

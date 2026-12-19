@@ -2033,12 +2033,16 @@ fn japanese_replacement_missing_a_glyph_after_240_changes_nothing() {
     if without_craft_fonts("japanese_replacement_missing_a_glyph_after_240_changes_nothing") {
         return;
     }
-    // The first CJK character that no face draws: the 242nd unique character, in a second font.
-    let faces = pdfcraft_fonts::document_japanese_fonts_for_style(false, false);
-    let missing = (0x4E00u32..0x9FFF)
-        .filter_map(char::from_u32)
-        .find(|ch| faces.iter().all(|face| pdfcraft_fonts::japanese_glyph_from(face, *ch).is_err()))
-        .expect("some CJK character is outside every face");
+    // The 242nd unique character, in a second font, that no face draws: an emoji. (The Japanese,
+    // Chinese, Traditional Chinese and Korean faces cover the CJK blocks among them.)
+    let missing = '\u{1F600}';
+    let faces: Vec<&pdfcraft_fonts::CraftFont> = pdfcraft_fonts::document_japanese_fonts_for_style(false, false)
+        .into_iter()
+        .chain(pdfcraft_fonts::document_chinese_font())
+        .chain(pdfcraft_fonts::document_traditional_chinese_font())
+        .chain(pdfcraft_fonts::document_korean_font())
+        .collect();
+    assert!(faces.iter().all(|face| pdfcraft_fonts::japanese_glyph_from(face, missing).is_err()), "the test character is drawn by a face");
     let replacement = format!("{}{missing}", covered_japanese_chars(241));
     let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
     let saved = write_incremental(&doc, &SaveOptions::default()).unwrap();
@@ -5398,15 +5402,161 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
     }
 }
 
+/// Chinese Add Text is written with a generated Type 3 font: the `/ToUnicode` map keeps copy and
+/// search working, and wrapping breaks between characters.
+#[test]
+fn chinese_added_text_uses_the_hans_type3_fallback() {
+    if pdfcraft_fonts::document_chinese_font().is_none() {
+        eprintln!("skipping the Chinese Add Text check: built without a craft-fonts Hans face (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let text = AddedText {
+        rect: [72.0, 600.0, 180.0, 700.0], text: "你好，世界！这是一段简体中文测试。".into(), size: 14.0, ..AddedText::default()
+    };
+    assert_eq!(first_undrawable(&text), None);
+    assert!(crate::added::lines(&text).len() > 1, "Chinese wraps between characters");
+    let mut doc = fixture();
+    add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
+    let doc = reopen(&doc);
+    let added = list_added(&doc);
+    let Content::Text(t) = &added[0].content else { panic!("expected text") };
+    assert_eq!(t.text, text.text, "the logical text is kept for editing");
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("PCAr"), "{content}");
+    let page = pdfcraft_model::pages(&doc).swap_remove(0);
+    let res = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    let (_, font) = fonts.as_dict().unwrap().iter().find(|(name, _)| name.starts_with(b"PCAr")).expect("a generated Chinese font");
+    let font = doc.resolve(font);
+    assert_eq!(font.as_dict().unwrap().name(b"Subtype"), Some(&b"Type3"[..]));
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let all: String = lines.iter().map(|l| l.text.as_str()).collect();
+    assert!(all.contains(&text.text), "{all}");
+}
+
+/// Japanese Add Text is written with a generated Type 3 font from the `Jpan` face: kana and the
+/// kanji beside them take that face, `/ToUnicode` keeps copy and search working, and wrapping
+/// breaks between characters.
+#[test]
+fn japanese_added_text_uses_the_jpan_type3_fallback() {
+    if pdfcraft_fonts::document_japanese_font().is_none() {
+        eprintln!("skipping the Japanese Add Text check: built without a craft-fonts Jpan face (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let text =
+        AddedText {
+            rect: [72.0, 600.0, 180.0, 700.0], text: "日本語のテキスト、ひらがなとカタカナ。".into(), size: 14.0, ..AddedText::default()
+        };
+    assert_eq!(first_undrawable(&text), None);
+    assert!(crate::added::lines(&text).len() > 1, "Japanese wraps between characters");
+    let mut doc = fixture();
+    add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
+    let doc = reopen(&doc);
+    let added = list_added(&doc);
+    let Content::Text(t) = &added[0].content else { panic!("expected text") };
+    assert_eq!(t.text, text.text, "the logical text is kept for editing");
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("PCAr"), "{content}");
+    let page = pdfcraft_model::pages(&doc).swap_remove(0);
+    let res = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    let (_, font) = fonts.as_dict().unwrap().iter().find(|(name, _)| name.starts_with(b"PCAr")).expect("a generated Japanese font");
+    let font = doc.resolve(font);
+    assert_eq!(font.as_dict().unwrap().name(b"Subtype"), Some(&b"Type3"[..]));
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let all: String = lines.iter().map(|l| l.text.as_str()).collect();
+    assert!(all.contains(&text.text), "{all}");
+}
+
+/// Korean Add Text is written with a generated Type 3 font from the `Kore` face, and words wrap
+/// at spaces rather than between syllables. `/ToUnicode` keeps copy and search working.
+#[test]
+fn korean_added_text_uses_the_kore_type3_fallback() {
+    if pdfcraft_fonts::document_korean_font().is_none() {
+        eprintln!("skipping the Korean Add Text check: built without a craft-fonts Kore face (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let text = AddedText {
+        rect: [72.0, 600.0, 180.0, 700.0],
+        text: "안녕하세요. 한국어 텍스트를 시험합니다. 한글은 낱말 사이에서 줄을 바꿉니다.".into(),
+        size: 14.0,
+        ..AddedText::default()
+    };
+    assert_eq!(first_undrawable(&text), None);
+    let lines = crate::added::lines(&text);
+    assert!(lines.len() > 1, "Korean wraps at its spaces");
+    // A line never starts inside a word: every run it breaks at is one of the source's words.
+    let words: std::collections::HashSet<&str> = text.text.split(' ').collect();
+    for line in lines.iter().skip(1) {
+        for word in line.split(' ') {
+            assert!(words.contains(word), "{word:?} is not a whole word of the source text");
+        }
+    }
+    let mut doc = fixture();
+    add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
+    let doc = reopen(&doc);
+    let Content::Text(t) = &list_added(&doc)[0].content else { panic!("expected text") };
+    assert_eq!(t.text, text.text, "the logical text is kept for editing");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let all: String = lines.iter().map(|l| l.text.as_str()).collect();
+    // Line breaks in the source fall at spaces, and the extractor keeps no trailing spaces, so
+    // compare the words: every one survives, in order (the page's own text may precede them).
+    let mut rest = all.as_str();
+    for word in text.text.split_whitespace() {
+        let at = rest.find(word).unwrap_or_else(|| panic!("{word:?} is missing from {all:?}"));
+        rest = &rest[at + word.len()..];
+    }
+}
+
+/// Traditional Chinese Add Text draws through the existing CJK path: the `Hant` face when the
+/// build input has one, the `Hans` face otherwise (same Han coverage, Simplified glyph forms).
+#[test]
+fn traditional_chinese_added_text_draws() {
+    if pdfcraft_fonts::document_chinese_font().is_none() {
+        eprintln!("skipping the Traditional Chinese Add Text check: built without a craft-fonts Hans face (set CRAFT_FONTS_DIR)");
+        return;
+    }
+    let text = AddedText {
+        rect: [72.0, 600.0, 180.0, 700.0],
+        text: "繁體中文的測試文字，包含標點符號。".into(),
+        size: 14.0,
+        chinese: ChineseForm::Traditional,
+        ..AddedText::default()
+    };
+    assert_eq!(first_undrawable(&text), None);
+    assert!(crate::added::lines(&text).len() > 1, "Traditional Chinese wraps between characters");
+    let mut doc = fixture();
+    add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
+    let doc = reopen(&doc);
+    let Content::Text(t) = &list_added(&doc)[0].content else { panic!("expected text") };
+    assert_eq!(t.text, text.text, "the logical text is kept for editing");
+    assert_eq!(t.chinese, ChineseForm::Traditional, "the choice travels with the item");
+    // The generated font's descriptor names the face that drew it: the Hant face when the build
+    // input has one (Noto Sans TC), the Hans face otherwise.
+    let page = pdfcraft_model::pages(&doc).swap_remove(0);
+    let res = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    let (_, font) = fonts.as_dict().unwrap().iter().find(|(name, _)| name.starts_with(b"PCAr")).expect("a generated Chinese font");
+    let font = doc.resolve(font);
+    let expected = pdfcraft_fonts::document_traditional_chinese_font().or_else(pdfcraft_fonts::document_chinese_font).expect("a Chinese face").family;
+    let desc = doc.resolve(font.as_dict().unwrap().get(b"FontDescriptor").unwrap()).as_dict().unwrap().clone();
+    let family = String::from_utf8_lossy(&desc.get(b"FontFamily").and_then(Object::as_string).unwrap().bytes).into_owned();
+    assert_eq!(family, expected, "the Traditional Chinese text took the {family} face");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let all: String = lines.iter().map(|l| l.text.as_str()).collect();
+    assert!(all.contains(&text.text), "{all}");
+}
+
 /// #125: page-content tools refuse text the standard fonts can't draw instead of writing `?`,
 /// and leave the document untouched.
 #[test]
 fn page_text_the_standard_fonts_cant_draw_is_refused() {
     let mut doc = fixture();
     let before: Vec<Vec<String>> = (0..3).map(|p| streams(&reopen(&doc), p)).collect();
-    let text = AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: "日本語のテキスト".into(), ..AddedText::default() };
+    // An emoji is outside every face this build has, so it stays refused.
+    let text = AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: "😀".into(), ..AddedText::default() };
     let err = add_content(&mut doc, 0, &Content::Text(text)).unwrap_err().to_string();
-    assert!(err.contains("\"日\" (U+65E5)"), "{err}");
+    assert!(err.contains("\"😀\" (U+1F600)"), "{err}");
     let hf = HeaderFooter {
         text: ["Ελληνικά".into(), String::new(), String::new(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
@@ -5421,8 +5571,8 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
     add_content(&mut doc, 0, &Content::Text(text.clone())).unwrap();
     // Retyping existing text is refused the same way, and the whole document is left as it was.
     let saved = write_incremental(&doc, &SaveOptions::default()).unwrap();
-    let retyped = AddedText { text: "Café 中".into(), ..text.clone() };
-    assert!(update_content(&mut doc, 0, 0, &Content::Text(retyped)).unwrap_err().to_string().contains("U+4E2D"));
+    let retyped = AddedText { text: "Café 😀".into(), ..text.clone() };
+    assert!(update_content(&mut doc, 0, 0, &Content::Text(retyped)).unwrap_err().to_string().contains("U+1F600"));
     assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), saved, "a refused update changes nothing");
     // A carriage return is checked where it would be drawn: added text splits on LF only, so
     // CRLF would leave a `?`; headers and watermarks split CRLF into lines, but not a lone CR.
@@ -5439,13 +5589,13 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
     let arabic = |text: &str| AddedText { rect: [72.0, 600.0, 300.0, 700.0], text: text.into(), ..AddedText::default() };
     // U+061C is in the Arabic block but is a direction mark that's dropped, not shaped: it never
     // makes text drawable, nor (with the face) undrawable.
-    assert!(add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}中"))).is_err());
+    assert!(add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}😀"))).is_err());
     if pdfcraft_fonts::arabic_has('م') {
         add_content(&mut doc, 0, &Content::Text(arabic("مرحبا Hello"))).unwrap();
         add_content(&mut doc, 0, &Content::Text(arabic("\u{061C}Hello"))).unwrap();
-        for text in ["مرحبا 中", "\u{061C}中"] {
+        for text in ["مرحبا 😀", "\u{061C}😀"] {
             let err = add_content(&mut doc, 0, &Content::Text(arabic(text))).unwrap_err().to_string();
-            assert!(err.contains("U+4E2D"), "{text:?}: {err}");
+            assert!(err.contains("U+1F600"), "{text:?}: {err}");
         }
     } else {
         // #403's own refusal says what's missing; the Add-text editor still keeps the draft.
@@ -5809,7 +5959,7 @@ fn added_thai_text_wraps_clusters_and_survives_reopen() {
     assert_eq!(super::added::lines(&narrow), ["กิ่", "กิ่", "กิ่"]);
     update_content(&mut doc, 0, 0, &Content::Text(AddedText { text: "แก้ไข น้ำ".into(), ..t.clone() })).unwrap();
     assert!(!own(&doc, 0).is_empty());
-    let bad = Content::Text(AddedText { text: "ไทย 日".into(), ..t });
+    let bad = Content::Text(AddedText { text: "ไทย 😀".into(), ..t });
     let before = list_added(&doc);
     assert!(update_content(&mut doc, 0, 0, &bad).is_err());
     assert_eq!(list_added(&doc), before);
@@ -8847,6 +8997,20 @@ fn added_text_is_wrapped_once_per_write() {
     assert!(calls <= 4, "the text was wrapped {calls} times for 40 lines");
 }
 
+/// Negative character spacing keeps a line from ever filling its box. Wrapping then holds every
+/// word on one line, appended and measured once each rather than copied and measured again for
+/// each word (which took minutes for this text); the widths still decide the breaks.
+#[test]
+fn added_text_that_never_fills_its_line_wraps_in_linear_time() {
+    let words = vec!["word"; 200_000].join(" ");
+    let packed = AddedText { rect: [0.0, 0.0, 100.0, 100.0], text: words.clone(), char_spacing: -10.0, ..AddedText::default() };
+    let start = std::time::Instant::now();
+    assert_eq!(added::lines(&packed), [words]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+    let plain = AddedText { rect: [0.0, 0.0, 60.0, 100.0], text: "one two three four".into(), size: 10.0, ..AddedText::default() };
+    assert_eq!(added::lines(&plain), ["one two", "three four"]);
+}
+
 /// Character spacing on added text (#4245) is the PDF's `Tc`, kept in `/PCAdded` so the item
 /// reopens with it; an item written without it reads 0.
 #[test]
@@ -10695,4 +10859,37 @@ fn review_inside_scope_group_move_matches_direct_transform_under_outer_scale() {
             );
         }
     }
+}
+
+/// A page that names one font under 300 resource names builds its metrics once: each alias
+/// used to build (and keep) a set of its own.
+#[test]
+fn font_aliases_share_one_set_of_metrics() {
+    let fonts: String = (0..300).map(|i| format!(" /A{i} 5 0 R")).collect();
+    let content: String = format!("BT 72 700 Td {} ET", (0..300).map(|i| format!("/A{i} 12 Tf (x) Tj ")).collect::<String>());
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font <<{fonts} >> >> >>"),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let doc = Document::open(Arc::new(out)).unwrap();
+    text::METRICS_BUILT.with(|n| n.set(0));
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert!(lines.iter().map(|l| l.text.matches('x').count()).sum::<usize>() >= 300, "{lines:?}");
+    let built = text::METRICS_BUILT.with(std::cell::Cell::get);
+    assert!(built < 10, "metrics built {built} times for one font");
 }

@@ -1,7 +1,8 @@
 use super::bookmarks::{BmAction, OutlineCtx, outline_item, outline_matches};
 use super::pages::{page_tools, pages, thumbnail_size};
 use super::{
-    Align, Align2, Color32, DocInfo, FieldKind, Layout, Nav, PdfCraftApp, Rect, RightPanel, Sense, Stroke, Tokens, human_size, icons, theme, vec2,
+    Align, Align2, Color32, DocInfo, FieldKind, Layout, Nav, PdfCraftApp, Rect, RightPanel, Rows, Sense, Stroke, Tokens, human_size, icons, theme,
+    vec2,
 };
 
 /// Draw the selected right-hand panel and apply its navigation, layer, bookmark or edit actions.
@@ -89,7 +90,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         }
                         // Right to left: close, "…", filter, search (Acrobat's order left to right).
                         if panel == RightPanel::Comments {
-                            panel_command = crate::comments_panel::header_controls(ui, info, view, doc.comments_hidden());
+                            panel_command = crate::comments_panel::header_controls(ui, info, view, doc.comments_hidden(), doc.edit_generation());
                         }
                         if panel == RightPanel::Comments
                             && icons::button(ui, "search", 26.0, view.comments.search.is_some(), tl!("Search comments")).clicked()
@@ -224,6 +225,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                 theme: &t,
                                 info,
                                 form: doc.form.as_slice(),
+                                generation: doc.edit_generation(),
                                 preparing,
                                 selection: &mut view.prepare,
                                 nav: &mut nav,
@@ -266,7 +268,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         sig_action = crate::sign_ui::panel(ui, &t, &doc.signatures, sig_expanded);
                     }
                     RightPanel::Accessibility => {
-                        a11y_action = crate::a11y_ui::panel(ui, &t, a11y, id);
+                        a11y_action = crate::a11y_ui::panel(ui, &t, a11y, id, doc.edit_generation());
                     }
                     RightPanel::Tags => {
                         let tags = tags_state.tags(doc);
@@ -395,7 +397,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         app.a11y_action(index, a);
     }
     if let Some(a) = compare_action {
-        app.compare_action(index, a);
+        app.compare_action(a);
     }
     match sig_action {
         Some(crate::sign_ui::PanelAction::Validate) => app.run_command("sign.validate"),
@@ -474,6 +476,7 @@ struct FieldsPanel<'a> {
     theme: &'a Tokens,
     info: &'a DocInfo,
     form: &'a [pdfcraft_engine::FormField],
+    generation: u64,
     preparing: bool,
     selection: &'a mut crate::prepare::PrepareView,
     nav: &'a mut Option<Nav>,
@@ -481,13 +484,13 @@ struct FieldsPanel<'a> {
 }
 
 fn fields(ui: &mut egui::Ui, panel: FieldsPanel<'_>) -> Option<(String, usize)> {
-    let FieldsPanel { theme: t, info, form, preparing, selection, nav, edit } = panel;
+    let FieldsPanel { theme: t, info, form, generation, preparing, selection, nav, edit } = panel;
     let mut properties = None;
     if info.fields.is_empty() {
         empty(ui, t, "text-cursor-input", "This document has no form fields.");
         return None;
     }
-    let rows = field_rows(&info.fields, form);
+    let rows = Rows::of(&info.fields, form, generation, selection);
     if preparing {
         ui.label(egui::RichText::new(tl!("Tab order: move a field with its arrows.")).small().color(t.text_muted));
         ui.label(egui::RichText::new(tl!("Shift- or Ctrl/Command-click to select several fields.")).small().color(t.text_muted));
@@ -501,7 +504,7 @@ fn fields(ui: &mut egui::Ui, panel: FieldsPanel<'_>) -> Option<(String, usize)> 
             }
         });
     }
-    for (p, page_rows) in rows {
+    for (p, page_rows) in &rows.rows {
         // A field's /P can name a page the document doesn't have (#1307); it reads as unplaced.
         let label = p
             .and_then(|p| info.pages.get(p))
@@ -509,7 +512,8 @@ fn fields(ui: &mut egui::Ui, panel: FieldsPanel<'_>) -> Option<(String, usize)> 
             .unwrap_or_else(|| tl!("Unplaced").to_string());
         ui.add_space(4.0);
         ui.label(egui::RichText::new(label).font(theme::semibold(12.5)).color(t.text_muted));
-        for (f, key) in page_rows {
+        for (i, key) in page_rows {
+            let f = &info.fields[*i];
             let selected = key.as_ref().is_some_and(|key| selection.selected.as_ref() == Some(key) || selection.also.contains(key));
             let icon = match f.kind {
                 FieldKind::Text => "text-cursor-input",
@@ -566,13 +570,13 @@ fn fields(ui: &mut egui::Ui, panel: FieldsPanel<'_>) -> Option<(String, usize)> 
                     if !selected {
                         selection.select(key.clone(), false);
                     }
-                    properties = Some(key);
+                    properties = Some(key.clone());
                 }
             } else if preparing
                 && resp.clicked()
                 && let Some(key) = key
             {
-                selection.select(key, ui.input(|i| i.modifiers.shift || i.modifiers.command));
+                selection.select(key.clone(), ui.input(|i| i.modifiers.shift || i.modifiers.command));
             }
             let resp = theme::hand(resp);
             // Only a row in view can be hovered: its tip isn't built for the others.
@@ -601,27 +605,29 @@ fn field_tip(f: &pdfcraft_render::Field) -> String {
 }
 
 /// One page's rows of the Fields panel: each field, with the form field and widget a click on
-/// it selects (`None` when the form has no widget of it on that page).
-type FieldRows<'a> = Vec<(&'a pdfcraft_render::Field, Option<(String, usize)>)>;
+/// it selects (`None` when the form has no widget of it on that page). A row names its field by
+/// index into `info.fields`, so the rows can be kept.
+pub(super) type FieldRows = Vec<(usize, Option<(String, usize)>)>;
 
 /// The Fields panel's rows: by page ("Unplaced" first), each page's in tab order. A row is paired
 /// with the first form field of its name, as the engine pairs them: one map, built once a frame.
 /// Searching the form for each row, and again inside the sort, was O(fields²) every frame.
-fn field_rows<'a>(fields: &'a [pdfcraft_render::Field], form: &[pdfcraft_engine::FormField]) -> Vec<(Option<usize>, FieldRows<'a>)> {
+pub(super) fn field_rows(fields: &[pdfcraft_render::Field], form: &[pdfcraft_engine::FormField]) -> Vec<(Option<usize>, FieldRows)> {
     let mut by_name: std::collections::HashMap<&str, &pdfcraft_engine::FormField> = std::collections::HashMap::with_capacity(form.len());
     for field in form {
         by_name.entry(field.name.as_str()).or_insert(field);
     }
     let rank = |name: &str| by_name.get(name).and_then(|f| f.widgets.iter().map(|w| w.tab).min()).unwrap_or(usize::MAX);
-    let mut ordered: Vec<&pdfcraft_render::Field> = fields.iter().collect();
-    ordered.sort_by_cached_key(|f| (f.page, rank(&f.name)));
-    let mut rows: Vec<(Option<usize>, FieldRows<'a>)> = Vec::new();
-    for f in ordered {
+    let mut ordered: Vec<usize> = (0..fields.len()).collect();
+    ordered.sort_by_cached_key(|&i| (fields[i].page, rank(&fields[i].name)));
+    let mut rows: Vec<(Option<usize>, FieldRows)> = Vec::new();
+    for i in ordered {
+        let f = &fields[i];
         let key =
             by_name.get(f.name.as_str()).and_then(|field| field.widgets.iter().position(|w| w.page == f.page).map(|wi| (field.name.clone(), wi)));
         match rows.last_mut() {
-            Some((page, page_rows)) if *page == f.page => page_rows.push((f, key)),
-            _ => rows.push((f.page, vec![(f, key)])),
+            Some((page, page_rows)) if *page == f.page => page_rows.push((i, key)),
+            _ => rows.push((f.page, vec![(i, key)])),
         }
     }
     rows
@@ -682,7 +688,7 @@ mod field_rows {
         type Named<'a> = Vec<(&'a str, Option<(String, usize)>)>;
         let rows: Vec<(Option<usize>, Named)> = field_rows(&fields, &form)
             .into_iter()
-            .map(|(page, rows)| (page, rows.into_iter().map(|(f, key)| (f.name.as_str(), key)).collect()))
+            .map(|(page, rows)| (page, rows.into_iter().map(|(i, key)| (fields[i].name.as_str(), key)).collect()))
             .collect();
         let key = |name: &str| Some((name.to_string(), 0));
         assert_eq!(

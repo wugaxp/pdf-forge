@@ -42,7 +42,7 @@ impl PdfCraftApp {
         let mark = if dirty { " •" } else { "" };
         let titled = |name: Option<String>| {
             name.or_else(|| self.combine_showing().then(|| tl!("Combine files").to_owned()))
-                .map_or_else(|| "PdfCraft".to_owned(), |name| format!("{name}{mark} — PdfCraft"))
+                .map_or_else(|| "PDF Forge".to_owned(), |name| format!("{name}{mark} — PDF Forge"))
         };
         let title = titled(self.active.and_then(|i| crate::canvas::tab_label(self, i)));
         // The web page's title is what an embedding host reads to tell which file opened, so it
@@ -76,6 +76,10 @@ impl PdfCraftApp {
             blank_paper: crate::paper::Paper::system(),
             date_format_draft: None,
             mode_override: None,
+            today_stamp: None,
+            compare_job: None,
+            a11y_job: None,
+            redact_search_job: None,
             left: LeftPanel::AllTools,
             side_panels: Default::default(),
             left_open: true,
@@ -133,7 +137,6 @@ impl PdfCraftApp {
             last_session: Default::default(),
             quit_session: None,
             reload_changed_files: true,
-            update_check_at_start: true,
             show_secured_notice: true,
             always_default_view: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -472,6 +475,10 @@ impl eframe::App for PdfCraftApp {
         self.check_restored_recent();
         // Chinese wants its own faces before the Japanese ones (one baseline per line).
         let cjk = theme::CjkPreference::for_language(lang.code());
+        self.text_style.chinese = match cjk {
+            theme::CjkPreference::TraditionalChinese => pdfcraft_engine::ChineseForm::Traditional,
+            _ => pdfcraft_engine::ChineseForm::Simplified,
+        };
         if !self.styled {
             egui_extras::install_image_loaders(ctx);
             theme::install_fonts_for(ctx, cjk);
@@ -621,6 +628,9 @@ impl eframe::App for PdfCraftApp {
             }
         }
         self.poll_export();
+        self.poll_compare();
+        self.poll_a11y();
+        self.poll_redact_search();
         self.auto_ocr_scanned_page();
         self.poll_ocr();
         self.poll_optimize();

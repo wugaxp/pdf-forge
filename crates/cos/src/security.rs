@@ -13,7 +13,7 @@ use pdfcraft_crypt::{EncryptDict, Method, SecurityHandler, StreamKind};
 use pdfcraft_filters::MAX_CHAIN;
 
 use crate::document::Held;
-use crate::{Dict, Document, Object, PdfString, Stream};
+use crate::{CosError, Dict, Document, Object, PdfString, Stream};
 
 /// How many references one read or write of an object may follow, with all that it loads on the
 /// way. How an object is treated can be given by reference, and what that loads can do the same: a
@@ -75,14 +75,27 @@ fn bytes_of(doc: &Document, d: &Dict, key: &[u8]) -> Vec<u8> {
 }
 
 /// Read the handler parameters from an `/Encrypt` dictionary.
-pub(crate) fn encrypt_dict(doc: &Document, d: &Dict) -> EncryptDict {
+///
+/// The name entries (`/Filter`, `/StmF`, `/StrF` and `/EFF`) may be indirect references
+/// (§7.6.3.1); each is resolved before use. One that is present but not a name fails the
+/// document rather than reading as `/Identity` or an absent entry: guessing would leave
+/// strings and streams in clear, so a malformed selector fails closed.
+pub(crate) fn encrypt_dict(doc: &Document, d: &Dict) -> Result<EncryptDict, CosError> {
     let int = |k: &[u8], default: i64| d.get(k).map(|v| doc.resolve(v)).and_then(|v| v.as_int()).unwrap_or(default);
-    let name = |d: &Dict, k: &[u8]| d.get(k).and_then(|v| doc.resolve(v).as_name().map(<[u8]>::to_vec));
+    let name = |d: &Dict, k: &[u8]| -> Result<Option<Vec<u8>>, CosError> {
+        match d.get(k).map(|v| doc.resolve(v)).as_deref() {
+            None | Some(Object::Null) => Ok(None),
+            Some(Object::Name(n)) => Ok(Some(n.to_vec())),
+            Some(_) => Err(CosError::Security(format!("the /Encrypt /{} entry is not a name", String::from_utf8_lossy(k)))),
+        }
+    };
     let mut crypt_filters = Vec::new();
     if let Some(cf) = d.get(b"CF").map(|c| doc.resolve(c)).and_then(|c| c.as_dict().cloned()) {
         for (k, v) in cf.iter() {
             let Some(f) = doc.resolve(v).as_dict().cloned() else { continue };
-            let method = match name(&f, b"CFM").as_deref() {
+            // A crypt filter's `/CFM` reads as its dictionary gives it: one that is not a name
+            // reads as absent, and the filter keeps no method (`Method::Identity`).
+            let method = match name(&f, b"CFM").ok().flatten().as_deref() {
                 Some(b"V2") => Method::Rc4,
                 Some(b"AESV2") => Method::Aes128,
                 Some(b"AESV3") => Method::Aes256,
@@ -109,8 +122,8 @@ pub(crate) fn encrypt_dict(doc: &Document, d: &Dict) -> EncryptDict {
         (4, None) => 128,
         _ => int(b"Length", 40),
     };
-    EncryptDict {
-        filter: name(d, b"Filter").unwrap_or_default(),
+    Ok(EncryptDict {
+        filter: name(d, b"Filter")?.unwrap_or_default(),
         v,
         r: int(b"R", 0),
         length_bits,
@@ -122,10 +135,10 @@ pub(crate) fn encrypt_dict(doc: &Document, d: &Dict) -> EncryptDict {
         p: int(b"P", -1) as i32,
         encrypt_metadata: !matches!(d.get(b"EncryptMetadata").map(|v| doc.resolve(v)).as_deref(), Some(Object::Bool(false))),
         crypt_filters,
-        stm_f: name(d, b"StmF").unwrap_or_else(|| b"Identity".to_vec()),
-        str_f: name(d, b"StrF").unwrap_or_else(|| b"Identity".to_vec()),
-        ef_f: name(d, b"EFF").unwrap_or_default(),
-    }
+        stm_f: name(d, b"StmF")?.unwrap_or_else(|| b"Identity".to_vec()),
+        str_f: name(d, b"StrF")?.unwrap_or_else(|| b"Identity".to_vec()),
+        ef_f: name(d, b"EFF")?.unwrap_or_default(),
+    })
 }
 
 /// Whether `f`, an entry of a `/Filter` chain or its only filter, is `/Crypt`.
@@ -333,4 +346,153 @@ fn stream(
     };
     let raw = if decrypt { h.decrypt_stream(num, generation, &s.raw, kind) } else { h.encrypt_stream(num, generation, &s.raw, kind) };
     Object::Stream(Stream { dict, raw: raw.into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parms(name: &str) -> Object {
+        let mut p = Dict::new();
+        p.set(b"Name".to_vec(), Object::name(name));
+        Object::Dict(p)
+    }
+
+    /// `/DecodeParms` lines up with `/Filter` entry by entry: an entry that is not a name (one
+    /// this reader cannot follow, say) must not shift the crypt filter's place, or the stream is
+    /// read under another filter's name — or as `Identity`, leaving it in clear.
+    #[test]
+    fn the_named_crypt_filter_reads_the_decode_parms_of_its_own_place() {
+        let doc = Document::new_empty();
+        let mut one = Dict::new();
+        one.set(b"Filter".to_vec(), Object::name("Crypt"));
+        one.set(b"DecodeParms".to_vec(), parms("MyCF"));
+        assert_eq!(named_crypt_filter(&doc, &one), Some(b"MyCF".to_vec()));
+        // A mixed chain: `/Crypt` is the second entry, and so is its parameter dictionary.
+        let mut mixed = Dict::new();
+        mixed.set(b"Filter".to_vec(), Object::Array(vec![Object::Null, Object::name("Crypt")]));
+        mixed.set(b"DecodeParms".to_vec(), Object::Array(vec![parms("First"), parms("Second")]));
+        assert_eq!(named_crypt_filter(&doc, &mixed), Some(b"Second".to_vec()), "the raw entries' index, not the names'");
+        // Dropping the selector agrees with reading it: the same place comes out of both arrays.
+        let dropped = drop_crypt_filter(&doc, &Stream::from_raw(mixed.clone(), Vec::new()));
+        let filters = dropped.get(b"Filter").and_then(Object::as_array).cloned().unwrap_or_default();
+        let left = dropped.get(b"DecodeParms").and_then(Object::as_array).cloned().unwrap_or_default();
+        assert_eq!((filters.len(), left.len()), (1, 1), "{dropped:?}");
+        assert_eq!(left[0].as_dict().and_then(|p| p.name(b"Name")), Some(b"First".as_slice()));
+        // `/Crypt` with no parameters names `Identity`; a chain without `/Crypt` names nothing.
+        let mut bare = Dict::new();
+        bare.set(b"Filter".to_vec(), Object::Array(vec![Object::name("Crypt")]));
+        assert_eq!(named_crypt_filter(&doc, &bare), Some(b"Identity".to_vec()));
+        let mut none = Dict::new();
+        none.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode")]));
+        assert_eq!(named_crypt_filter(&doc, &none), None);
+        assert_eq!(named_crypt_filter(&doc, &Dict::new()), None);
+    }
+
+    /// A stream can select its crypt filter by reference at every step: the chain, an entry of it,
+    /// the parameters, an entry of those, and the name (ISO 32000-2 §7.3.10, §7.4.10).
+    #[test]
+    fn the_named_crypt_filter_follows_references() {
+        let mut doc = Document::new_empty();
+        let name = doc.add(Object::name("Target"));
+        let hop = doc.add(Object::Ref(name));
+        for named in [Object::name("Target"), Object::Ref(name), Object::Ref(hop)] {
+            let mut parms = Dict::new();
+            parms.set(b"Name".to_vec(), named.clone());
+            let cases = [
+                (Object::name("Crypt"), Object::Dict(parms.clone())),
+                (Object::name("Crypt"), Object::Ref(doc.add(Object::Dict(parms.clone())))),
+                (Object::Array(vec![Object::name("Crypt")]), Object::Ref(doc.add(Object::Array(vec![Object::Dict(parms.clone())])))),
+                (Object::Ref(doc.add(Object::name("Crypt"))), Object::Dict(parms)),
+            ];
+            for (filter, decode_parms) in cases {
+                let mut d = Dict::new();
+                d.set(b"Filter".to_vec(), filter);
+                d.set(b"DecodeParms".to_vec(), decode_parms);
+                assert_eq!(named_crypt_filter(&doc, &d), Some(b"Target".to_vec()));
+            }
+        }
+    }
+
+    /// `/Filter`, `/StmF`, `/StrF` and `/EFF` may be indirect references, which are resolved.
+    /// A present selector that is not a name must fail the document, not read as `/Identity`
+    /// or as absent (strings and streams would silently stay in clear).
+    #[test]
+    fn encrypt_name_entries_follow_references_and_fail_closed() {
+        let mut doc = Document::new_empty();
+        let stdcf = doc.add(Object::name("StdCF"));
+        let mut d = Dict::new();
+        d.set(b"V".to_vec(), Object::Int(4));
+        d.set(b"R".to_vec(), Object::Int(4));
+        d.set(b"Filter".to_vec(), Object::Ref(doc.add(Object::name("Standard"))));
+        d.set(b"StmF".to_vec(), Object::Ref(stdcf));
+        d.set(b"StrF".to_vec(), Object::name("StdCF"));
+        let read = encrypt_dict(&doc, &d).unwrap();
+        assert_eq!(
+            (read.filter.as_slice(), read.stm_f.as_slice(), read.str_f.as_slice()),
+            (b"Standard".as_slice(), b"StdCF".as_slice(), b"StdCF".as_slice())
+        );
+
+        d.set(b"EFF".to_vec(), Object::Ref(stdcf));
+        assert_eq!(encrypt_dict(&doc, &d).unwrap().ef_f.as_slice(), b"StdCF");
+
+        // A present selector that is not a name fails, whichever entry it is.
+        let mut base = d.clone();
+        base.set(b"EFF".to_vec(), Object::name("StdCF"));
+        for (key, value) in [
+            (b"StmF".as_slice(), Object::Int(0)),
+            (b"StrF".as_slice(), Object::String(PdfString::literal(b"StdCF".to_vec()))),
+            (b"EFF".as_slice(), Object::Dict(Dict::new())),
+            (b"Filter".as_slice(), Object::Ref(doc.add(Object::Int(4)))),
+        ] {
+            let mut d = base.clone();
+            d.set(key.to_vec(), value);
+            assert!(matches!(encrypt_dict(&doc, &d), Err(CosError::Security(_))), "{:?}: not a name", String::from_utf8_lossy(key));
+        }
+
+        // Absent (or null) entries keep their documented defaults: /Identity for the stream
+        // and string selectors, the string filter for embedded files.
+        let mut d = Dict::new();
+        d.set(b"V".to_vec(), Object::Int(4));
+        d.set(b"R".to_vec(), Object::Int(4));
+        d.set(b"Filter".to_vec(), Object::name("Standard"));
+        d.set(b"EFF".to_vec(), Object::Null);
+        let read = encrypt_dict(&doc, &d).unwrap();
+        assert_eq!(
+            (read.stm_f.as_slice(), read.str_f.as_slice(), read.ef_f.as_slice()),
+            (b"Identity".as_slice(), b"Identity".as_slice(), b"".as_slice())
+        );
+    }
+
+    /// Each part of a crypt filter reads the same by reference: `/CFM` read as absent was
+    /// `/Identity`, so a whole file's streams stayed ciphertext, and a filter's `/Length` given
+    /// by reference was the default.
+    #[test]
+    fn a_crypt_filter_reads_the_same_by_reference() {
+        let mut filter = Dict::new();
+        filter.set(b"CFM".to_vec(), Object::name("AESV2"));
+        filter.set(b"Length".to_vec(), Object::Int(5));
+        let cf = |filter: Dict| {
+            let mut cf = Dict::new();
+            cf.set(b"StdCF".to_vec(), Object::Dict(filter));
+            Object::Dict(cf)
+        };
+        let mut d = Dict::new();
+        d.set(b"V".to_vec(), Object::Int(4));
+        d.set(b"R".to_vec(), Object::Int(4));
+        d.set(b"Filter".to_vec(), Object::name("Standard"));
+        d.set(b"CF".to_vec(), cf(filter.clone()));
+        let direct = encrypt_dict(&Document::new_empty(), &d).unwrap();
+        assert_eq!(direct.crypt_filters, vec![(b"StdCF".to_vec(), Method::Aes128)]);
+        assert_eq!(direct.length_bits, 40, "the filter's own length, in bytes");
+        let mut doc = Document::new_empty();
+        for key in [b"CFM".as_slice(), b"Length"] {
+            let mut by_reference = filter.clone();
+            let r = doc.add(filter.get(key).unwrap().clone());
+            by_reference.set(key.to_vec(), Object::Ref(r));
+            let mut one = d.clone();
+            one.set(b"CF".to_vec(), cf(by_reference));
+            assert_eq!(encrypt_dict(&doc, &one).unwrap(), direct, "/{} in the filter", String::from_utf8_lossy(key));
+        }
+    }
 }

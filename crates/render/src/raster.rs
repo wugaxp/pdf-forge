@@ -29,7 +29,7 @@ use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::AlphaColor;
 use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
-use hayro::{RenderCache, RenderSettings, render_into, render_size};
+use hayro::{RenderCache, RenderCacheStores, RenderSettings, render_into, render_size};
 
 use crate::{Pixels, ReadingColors};
 
@@ -452,6 +452,163 @@ fn render_page<'a>(
     }
 }
 
+/// A whole page rendered at one scale, kept by a worker so the next tile of that page copies
+/// pixels instead of interpreting the page again. Small enough to be worth its memory.
+struct Surface {
+    key: SurfaceKey,
+    width: u32,
+    height: u32,
+    pixels: Pixels,
+}
+
+/// What a surface is kept by: its page, and the kind of rendering it holds. Not the request's
+/// tag beyond its print bit: two tags rendering the same page the same way share pixels.
+type SurfaceKey = (usize, u32, bool, bool);
+
+/// Largest whole-page surface cached per worker (16 MB). A tiled page is usually much larger;
+/// those keep the ordinary per-tile path.
+const MAX_SURFACE_PIXELS: u64 = 4_000_000;
+/// Whole-page surfaces kept per worker (or by [`PageRenderer`]): the canvas alternates between
+/// a few pages and scales, and one slot re-rendered the whole page on every alternation. The
+/// pixel budget still bounds the cache, whatever arrives.
+const MAX_SURFACES: usize = 2;
+/// How many keys a [`SurfaceCache`] remembers tile requests for. A forgotten count only delays
+/// building a surface.
+const MAX_TILE_KEYS: usize = 32;
+
+/// Tile requests of one page and scale before its whole-page surface is rendered. Each tile
+/// render interprets the page again, so one surface answers every later tile as a copy; but a
+/// single tiny tile of a large page must never cost a full-page render — the render would cost
+/// far more than the tile. [`SurfaceCache::worth_building`] builds at once for a tile covering
+/// a quarter of the page: the full render then costs about what four such tiles cost anyway.
+const SURFACE_PAYBACK_TILES: u32 = 2;
+
+/// Whole-page surfaces kept by one worker (or by [`PageRenderer`]), most recently used first,
+/// and the tile requests seen for pages no surface is kept for yet.
+struct SurfaceCache {
+    surfaces: Vec<Surface>,
+    tile_hits: Vec<(SurfaceKey, u32)>,
+}
+
+impl SurfaceCache {
+    fn new() -> Self {
+        Self { surfaces: Vec::new(), tile_hits: Vec::new() }
+    }
+
+    /// The tile copied out of the cached surface for `key`, when one holds it. The surface
+    /// becomes the most recently used.
+    fn copy(&mut self, key: SurfaceKey, tile: Tile) -> Option<Output> {
+        let at = self.surfaces.iter().position(|s| s.key == key)?;
+        let out = tile_from_surface(&self.surfaces[at], tile)?;
+        let used = self.surfaces.remove(at);
+        self.surfaces.insert(0, used);
+        Some(out)
+    }
+
+    /// Whether this tile should be answered by rendering the whole page once for `key` rather
+    /// than as its own render: when the tile already covers a quarter of the page (the full
+    /// render costs about what four such tiles cost), or from the second tile request of the
+    /// same page and scale (one surface answers that page's tiles from then on).
+    fn worth_building(&mut self, key: SurfaceKey, tile: Tile, page_pixels: u64) -> bool {
+        if self.surfaces.iter().any(|s| s.key == key) {
+            // Already built: the copy above failed for want of memory, and rendering the page
+            // again would fail the same way.
+            return false;
+        }
+        let hits = match self.tile_hits.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => {
+                *n = n.saturating_add(1);
+                *n
+            }
+            None => {
+                if self.tile_hits.len() >= MAX_TILE_KEYS {
+                    self.tile_hits.remove(0);
+                }
+                self.tile_hits.push((key, 1));
+                1
+            }
+        };
+        let tile_pixels = u64::from(tile.w.clamp(1, 4096)) * u64::from(tile.h.clamp(1, 4096));
+        tile_pixels * 4 >= page_pixels || hits >= SURFACE_PAYBACK_TILES
+    }
+
+    /// Keep the whole page rendered for `key`, most recently used first, within [`MAX_SURFACES`]
+    /// surfaces and [`MAX_SURFACE_PIXELS`] pixels together.
+    fn insert(&mut self, key: SurfaceKey, width: u32, height: u32, pixels: Pixels) {
+        self.surfaces.retain(|s| s.key != key);
+        self.surfaces.insert(0, Surface { key, width, height, pixels });
+        while self.surfaces.len() > 1
+            && (self.surfaces.len() > MAX_SURFACES
+                || self.surfaces.iter().map(|s| u64::from(s.width) * u64::from(s.height)).sum::<u64>() > MAX_SURFACE_PIXELS)
+        {
+            self.surfaces.pop();
+        }
+    }
+}
+
+fn tile_from_surface(surface: &Surface, tile: Tile) -> Option<Output> {
+    let (tw, th) = (tile.w.clamp(1, 4096), tile.h.clamp(1, 4096));
+    let mut pixels = Pixels::zeroed(tw as usize, th as usize)?;
+    let src = &*surface.pixels;
+    let dst = pixels.bytes_mut();
+    let (src_w, src_h) = (surface.width as usize, surface.height as usize);
+    // Row-wise contiguous copies, one per row rather than one per pixel. Columns the tile
+    // hangs past the page's right edge stay zeroed, as do rows past its bottom.
+    let cols = src_w.saturating_sub(tile.x as usize).min(tw as usize);
+    for row in 0..th as usize {
+        let sy = (tile.y as usize).saturating_add(row);
+        if sy >= src_h {
+            break;
+        }
+        let si = (sy * src_w + tile.x as usize) * 4;
+        let di = row * tw as usize * 4;
+        if let (Some(s), Some(d)) = (src.get(si..si + cols * 4), dst.get_mut(di..di + cols * 4)) {
+            d.copy_from_slice(s);
+        }
+    }
+    Some((tw, th, pixels, None))
+}
+
+/// Render a tile, reusing a whole-page surface when one is already cached (or is worth
+/// rendering once for the tiles to come). Falls back to the ordinary tile path for pages
+/// beyond [`MAX_SURFACE_PIXELS`].
+fn render_with_surface<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    config: &RenderConfig,
+    req: RenderRequest,
+    surfaces: &mut SurfaceCache,
+) -> Result<Output, (String, bool)> {
+    let Some(tile) = req.tile.filter(|_| req.kind == RequestKind::Pixels) else {
+        return render_page(pdf, cache, settings, config, req);
+    };
+    let key = (req.page, req.scale.to_bits(), req.preview, req.tag & PRINT_TAG != 0);
+    if let Some(out) = surfaces.copy(key, tile) {
+        return Ok(out);
+    }
+    // Tiles are bounded by construction, so the page itself may be arbitrarily large; only one
+    // within `MAX_SURFACE_PIXELS` (and the renderer's side caps) becomes a surface.
+    let (fits, page_pixels) = pdf.pages().get(req.page).map_or((false, 0), |page| {
+        let (w, h) = page.render_dimensions();
+        let scale = req.scale.clamp(0.01, 400.0);
+        let fw = device_pixels(w, scale);
+        let fh = device_pixels(h, scale);
+        let pixels = u64::from(fw) * u64::from(fh);
+        (fw <= MAX_SIDE as u32 && fh <= MAX_SIDE as u32 && pixels <= MAX_SURFACE_PIXELS, pixels)
+    });
+    if fits && surfaces.worth_building(key, tile, page_pixels) {
+        let full = RenderRequest { tile: None, ..req };
+        if let Ok((w, h, pixels, None)) = render_page(pdf, cache, settings, config, full) {
+            surfaces.insert(key, w, h, pixels);
+            if let Some(out) = surfaces.copy(key, tile) {
+                return Ok(out);
+            }
+        }
+    }
+    render_page(pdf, cache, settings, config, req)
+}
+
 fn finish(req: RenderRequest, start: Stopwatch, r: Result<Output, (String, bool)>, warnings: Vec<RenderWarning>) -> RenderedPage {
     let millis = start.millis();
     match r {
@@ -491,13 +648,31 @@ pub struct PageRenderer {
     pdf: Option<Pdf>,
     settings: InterpreterSettings,
     stats: RenderStats,
+    surfaces: SurfaceCache,
+    /// This document's render caches. A `RenderCache` borrows its document (its fonts hold it),
+    /// so one cannot live here beside the `Pdf` it would borrow — a self-reference safe Rust
+    /// cannot express — and every render builds a fresh cache instead. What carries across
+    /// renders is the caches' [`RenderCacheStores`]: decoded images, colour spaces and ICC
+    /// profiles read once for the document ([`decoded_image_decodes`](Self::decoded_image_decodes)
+    /// counts the reads). Fonts and glyph outlines are rebuilt per render. The stores key on
+    /// positions and contents in the file, which never changes here (the panic re-parse reads
+    /// the same bytes), so their hits stay correct for the renderer's whole life.
+    stores: RenderCacheStores,
 }
 
 impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
         let pdf = parse(&bytes, config.password.as_deref());
         let settings = config.settings();
-        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        Self {
+            bytes,
+            config,
+            pdf,
+            settings,
+            stats: RenderStats { parser_builds: 1, ..RenderStats::default() },
+            surfaces: SurfaceCache::new(),
+            stores: RenderCacheStores::new(),
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -507,6 +682,12 @@ impl PageRenderer {
     /// Snapshot the work counters collected by this renderer.
     pub fn stats(&self) -> RenderStats {
         self.stats
+    }
+
+    /// How many images this renderer has decoded (its stores' misses): diagnostics and bench
+    /// hooks — a count that stops growing says later renders reuse the decoded images.
+    pub fn decoded_image_decodes(&self) -> usize {
+        self.stores.decoded_image_decodes()
     }
 
     /// Extract one page for statistics, with semantic exclusions. Never rasterizes or panics.
@@ -536,13 +717,14 @@ impl PageRenderer {
         let Some(pdf) = self.pdf.as_ref() else {
             return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
         };
-        let cache = RenderCache::new();
+        let cache = self.stores.new_cache();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let settings = warning_settings(&self.settings, warnings.clone());
-        let r = render_page(pdf, &cache, &settings, &self.config, req);
+        let r = render_with_surface(pdf, &cache, &settings, &self.config, req, &mut self.surfaces);
         let warnings = take_warnings(&warnings);
         if matches!(r, Err((_, true))) {
             self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            self.surfaces = SurfaceCache::new();
             self.stats.parser_builds += 1;
         }
         finish(req, start, r, warnings)
@@ -559,3 +741,232 @@ pub(crate) fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// The fork's own hardening, whose checks ran in this file's former inline `mod tests`
+/// (their names unchanged): whole-page surfaces answer the tiles of a tiled page, capped at two
+/// surfaces and [`MAX_SURFACE_PIXELS`] pixels together; one document's images, colour spaces
+/// and ICC profiles are read once for a [`PageRenderer`]'s whole life; and
+/// [`RenderPool::replace_bytes`] swaps a pool's document under its running workers. Upstream's
+/// tests moved to [`tests`]; these cover only what this fork keeps.
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    const ONE_PAGE: &[u8] = b"%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R >> endobj
+4 0 obj << /Length 35 >> stream
+0 0 1 rg 10 10 30 20 re f
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+    const ONE_PAGE_TWICE: &[u8] = b"%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R >> endobj
+4 0 obj << /Length 35 >> stream
+0 0 1 rg 10 10 30 20 re f
+endstream endobj
+5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+    /// A page whose stream objects 5, 6, … are `objects` (dictionary, data), drawn by `content`
+    /// with `resources`, on a 130 × 70 pt page.
+    fn image_cache_pdf(content: &str, resources: &str, objects: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut pdf = format!(
+            "%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 130 70] /Contents 4 0 R /Resources {resources} >> endobj
+4 0 obj << /Length {} >> stream
+{content}
+endstream endobj
+",
+            content.len()
+        )
+        .into_bytes();
+        for (i, (dict, data)) in objects.iter().enumerate() {
+            pdf.extend(format!("{} 0 obj {dict} stream\n", i + 5).bytes());
+            pdf.extend_from_slice(data);
+            pdf.extend_from_slice(b"\nendstream endobj\n");
+        }
+        pdf.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF");
+        pdf
+    }
+
+    const ONE_PIXEL_RGB: &str = "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>";
+
+    /// One tiny tile of a page is rendered on its own: rendering the whole page for it would
+    /// cost far more than the tile. But tiles a page is actually read in (the second of the
+    /// same page and scale) buy one whole-page surface, which the rest copy out of. Every tile
+    /// is exactly its part of the full render either way.
+    #[test]
+    fn repeated_tiles_share_one_surface_but_one_tiny_tile_does_not_buy_one() {
+        let mut r = PageRenderer::new(Arc::new(ONE_PAGE.to_vec()), RenderConfig::default());
+        let full = r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 2.0, tag: 0, ..Default::default() });
+        assert!(full.error.is_none(), "{:?}", full.error);
+        let tiles = [Tile { x: 30, y: 40, w: 50, h: 30 }, Tile { x: 0, y: 0, w: 40, h: 20 }, Tile { x: 120, y: 60, w: 40, h: 30 }];
+        let mut outs = Vec::new();
+        for (i, tile) in tiles.iter().enumerate() {
+            let part = r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: Some(*tile), scale: 2.0, tag: 0, ..Default::default() });
+            assert!(part.error.is_none(), "{:?}", part.error);
+            if i == 0 {
+                assert!(r.surfaces.surfaces.is_empty(), "one tiny tile never renders the whole page for it");
+            } else {
+                assert_eq!(r.surfaces.surfaces.len(), 1, "one surface serves the page's tiles");
+            }
+            outs.push(part);
+        }
+        for (tile, part) in tiles.iter().zip(&outs) {
+            assert_eq!((part.width, part.height), (tile.w, tile.h));
+            for y in 0..tile.h {
+                for x in 0..tile.w {
+                    let a = &full.rgba[((((tile.y + y) * full.width) + tile.x + x) * 4) as usize..][..4];
+                    let b = &part.rgba[((y * tile.w + x) * 4) as usize..][..4];
+                    assert_eq!(a, b, "pixel {x},{y} of {tile:?}");
+                }
+            }
+        }
+    }
+
+    /// The surface cache keeps the pages being read in (two at most, 16 MB together) and drops
+    /// the one least recently used: alternating tiles of two pages never re-render for the
+    /// other one's sake.
+    #[test]
+    fn the_surface_cache_keeps_two_pages_and_drops_the_least_recently_used() {
+        let mut r = PageRenderer::new(Arc::new(ONE_PAGE_TWICE.to_vec()), RenderConfig::default());
+        let tile = Tile { x: 0, y: 0, w: 40, h: 20 };
+        let req = |page: usize, scale: f32| RenderRequest { page, kind: RequestKind::Pixels, tile: Some(tile), scale, tag: 0, ..Default::default() };
+        for _ in 0..2 {
+            for (page, scale) in [(0, 2.0), (1, 2.0)] {
+                let out = r.render(req(page, scale));
+                assert!(out.error.is_none(), "{:?}", out.error);
+            }
+        }
+        assert_eq!(r.surfaces.surfaces.len(), 2, "both pages' surfaces are kept");
+        // A third key (page 0 at another scale) builds its surface too and drops the least
+        // recently used: page 0's at scale 2.0, which page 1's look pushed back.
+        for _ in 0..2 {
+            let out = r.render(req(0, 1.5));
+            assert!(out.error.is_none(), "{:?}", out.error);
+        }
+        let keys: Vec<SurfaceKey> = r.surfaces.surfaces.iter().map(|s| s.key).collect();
+        assert_eq!(keys.len(), 2, "the cache stays at two surfaces");
+        assert!(keys.contains(&(0, 1.5f32.to_bits(), false, false)), "{keys:?}");
+        assert!(keys.contains(&(1, 2.0f32.to_bits(), false, false)), "{keys:?}");
+        assert!(!keys.contains(&(0, 2.0f32.to_bits(), false, false)), "{keys:?}");
+        let pixels: u64 = r.surfaces.surfaces.iter().map(|s| u64::from(s.width) * u64::from(s.height)).sum();
+        assert!(pixels <= MAX_SURFACE_PIXELS, "{pixels} pixels of surfaces");
+    }
+
+    /// `tile_from_surface` copies whole rows with one `copy_from_slice` each: a tile inside the
+    /// page matches a per-pixel copy, and columns hanging past the page's right edge and rows
+    /// past its bottom stay zeroed — as does a tile entirely outside. The row slices are still
+    /// bounds-checked (`get`/`get_mut`), so a hostile page's dimensions cannot panic here.
+    #[test]
+    fn tile_from_surface_copies_rows_and_zeroes_off_page_edges() {
+        // A 4×3 page whose pixel (x, y) holds the bytes (x+1, y+1, 7, 255): every pixel unique.
+        let page_bytes: Vec<u8> = (0..3usize).flat_map(|y| (0..4usize).flat_map(move |x| [x as u8 + 1, y as u8 + 1, 7, 255])).collect();
+        let words: Vec<u32> = page_bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let surface = Surface { key: (0, 0, false, false), width: 4, height: 3, pixels: Pixels::from(words) };
+        fn pixel(bytes: &[u8], x: usize, y: usize) -> &[u8] {
+            &bytes[(y * 4 + x) * 4..][..4]
+        }
+
+        // Fully inside the page: an exact copy, pixel for pixel, of the tile's source rows.
+        let tile = Tile { x: 1, y: 1, w: 2, h: 2 };
+        let (tw, th, out, text) = tile_from_surface(&surface, tile).expect("a 2×2 tile always fits");
+        assert_eq!((tw, th), (2, 2));
+        assert!(text.is_none());
+        for y in 0..2usize {
+            for x in 0..2usize {
+                assert_eq!(&out[(y * 2 + x) * 4..][..4], pixel(&page_bytes, x + 1, y + 1), "pixel {x},{y}");
+            }
+        }
+
+        // Hanging past the page's right and bottom edges: only the on-page part is copied.
+        let tile = Tile { x: 3, y: 2, w: 4, h: 4 };
+        let (_, _, out, _) = tile_from_surface(&surface, tile).expect("a bounded tile always fits");
+        for y in 0..4usize {
+            for x in 0..4usize {
+                if x == 0 && y == 0 {
+                    assert_eq!(&out[(y * 4 + x) * 4..][..4], pixel(&page_bytes, 3, 2), "the on-page pixel is copied");
+                } else {
+                    assert_eq!(&out[(y * 4 + x) * 4..][..4], &[0, 0, 0, 0], "pixel {x},{y} is off the page");
+                }
+            }
+        }
+
+        // Entirely outside the page: nothing to copy.
+        let tile = Tile { x: 9, y: 9, w: 2, h: 2 };
+        let (_, _, out, _) = tile_from_surface(&surface, tile).expect("a bounded tile always fits");
+        assert!(out.iter().all(|&b| b == 0), "a tile past the page's bottom right corner is all zeroes");
+    }
+
+    /// A `PageRenderer` decodes the document's images once for its whole life: every render
+    /// builds a cache of its own, but they all share the cache's stores (`PageRenderer` cannot
+    /// keep a cache borrowing its document across `&mut self` renders; the stores borrow
+    /// nothing and are what persists).
+    #[test]
+    fn images_are_decoded_once_across_page_renderer_renders() {
+        let pdf = image_cache_pdf(
+            // The image at two sizes: one decode serves both (patch 32), and one serves both
+            // renders.
+            "q 50 0 0 50 10 10 cm /A Do Q q 40 0 0 40 80 15 cm /A Do Q",
+            "<< /XObject << /A 5 0 R >> >>",
+            &[(ONE_PIXEL_RGB, b"\xff\x00\x00")],
+        );
+        let req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 0, preview: false };
+        let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
+        let first = r.render(req);
+        assert!(first.error.is_none(), "{:?}", first.error);
+        let decoded = r.decoded_image_decodes();
+        assert!(decoded >= 1, "the image decoded through the stores");
+        let second = r.render(req);
+        assert!(second.error.is_none(), "{:?}", second.error);
+        assert_eq!(second.rgba, first.rgba, "the second render draws the same pixels");
+        assert_eq!(r.decoded_image_decodes(), decoded, "the second render decoded the image again");
+    }
+
+    /// Poll one pool until it answers (a loaded CI machine runs many render tests at once).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(page) = pool.try_recv() {
+                return page;
+            }
+            assert!(std::time::Instant::now() < deadline, "no worker result");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// [`RenderPool::replace_bytes`] swaps the document under a running pool: the next request
+    /// parses the new source on the pool's existing workers instead of a fresh pool.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replacing_pool_bytes_reuses_its_workers() {
+        let make = |word: &str| {
+            let body = format!("BT /F1 12 Tf 20 70 Td ({word}) Tj ET\n");
+            let pdf = format!(
+                "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n4 0 obj << /Length {} >> stream\n{body}endstream endobj\n5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF",
+                body.len()
+            );
+            Arc::new(pdf.into_bytes())
+        };
+        let req = |tag| RenderRequest { page: 0, kind: RequestKind::Text, tile: None, scale: 1.0, tag, ..Default::default() };
+        let pool = RenderPool::new(make("Hello"), 1, RenderConfig::default());
+        pool.set_queue(vec![req(1)]);
+        let first = receive_before_deadline(&pool);
+        assert!(first.text.as_ref().is_some_and(|t| t.plain_text().contains("Hello")));
+        let workers = lock(&pool.shared.busy).len();
+        pool.replace_bytes(make("World"), RenderConfig::default());
+        pool.set_queue(vec![req(2)]);
+        let second = receive_before_deadline(&pool);
+        assert!(second.text.as_ref().is_some_and(|t| t.plain_text().contains("World")), "new source was parsed");
+        assert_eq!(lock(&pool.shared.busy).len(), workers, "the pool kept its worker");
+    }
+}

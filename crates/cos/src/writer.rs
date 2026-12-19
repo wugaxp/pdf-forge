@@ -207,6 +207,9 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
+    if let Some(e) = doc.allocation_error() {
+        return Err(e.clone());
+    }
     // Reconstructed files have no chain to append to; added or removed encryption must
     // rewrite every object; redaction must not leave the old revision behind. All need a full save.
     if doc.reconstructed() || doc.encryption_changed() || doc.full_save_required() {
@@ -214,6 +217,7 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     }
     let mut doc = doc.clone();
     stamp_mod_date(&mut doc, opts);
+    materialize_trailer_dicts(&mut doc);
     let original = doc.bytes().clone();
     // The revision is written on its own and joined to the original at the end, so the result is
     // allocated once at its exact size: growing a buffer that holds a large original past a
@@ -259,7 +263,7 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     } else {
         trailer.set(b"Size".to_vec(), Object::Int(size as i64));
         let xref_at = base + out.len() as u64;
-        write_xref_table(&mut out, &offsets, prev.is_none());
+        write_xref_table(&mut out, &offsets, prev.is_none())?;
         out.extend_from_slice(b"trailer\n");
         write_dict(&trailer, &mut out);
         let _ = write!(out, "\nstartxref\n{xref_at}\n%%EOF\n");
@@ -340,10 +344,14 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
+    if let Some(e) = doc.allocation_error() {
+        return Err(e.clone());
+    }
     // A full traversal must not fill the editor's shared caches (which undo snapshots also
     // own). Parsed objects and decoded object streams are temporary working data here.
     let mut reader = doc.object_reader();
     stamp_mod_date(&mut reader.document, opts);
+    materialize_trailer_dicts(&mut reader.document);
     let trailer_in = reader.document.trailer().clone();
     let (map, order) = full_save_order(&mut reader, &trailer_in)?;
     let version = reader.document.version().chars().take(3).collect::<String>();
@@ -417,7 +425,7 @@ pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosErro
         let offsets: BTreeMap<u32, (u64, u16, bool)> =
             rows.iter().filter_map(|(n, r)| if let Row::InFile(o, g) = r { Some((*n, (*o, *g, true))) } else { None }).collect();
         let xref_at = out.len();
-        write_xref_table(&mut out, &offsets, true);
+        write_xref_table(&mut out, &offsets, true)?;
         out.extend_from_slice(b"trailer\n");
         write_dict(&trailer, &mut out);
         let _ = write!(out, "\nstartxref\n{xref_at}\n%%EOF\n");
@@ -530,10 +538,12 @@ fn output_number(index: usize) -> Result<u32, CosError> {
 /// Objects added since the file was read (their numbers are not in use in it) that nothing an
 /// incremental update writes refers to: what one edit added and a later one unlinked, such as a
 /// deleted comment or a cleared redaction mark. The file never held them, so leaving them out
-/// loses nothing, while writing them would keep what the user removed. Only the update is walked:
-/// from the trailer and the file's changed objects through additions. An unchanged object of the
-/// file is not followed: a reference it holds to such a number already reads as null in the file
-/// (a damaged file's dangling reference), and it still does.
+/// loses nothing, while writing them would keep what the user removed. The update is walked:
+/// from the trailer and the file's changed objects through additions. What an unchanged object
+/// of the file names counts as a reference too, even where it dangles in the file (a damaged
+/// file's reference, or one past its `/Size`): [`Document::add`] can hand such a number to an
+/// addition, and writing that free would leave the saved file pointing at nothing where the
+/// file itself points at the addition.
 pub(crate) fn unlinked_additions(doc: &Document) -> HashSet<u32> {
     let added = |num: u32| matches!(doc.xref_entry(num), None | Some(XrefEntry::Free { .. }));
     let mut pending: HashMap<u32, Arc<Object>> =
@@ -549,6 +559,17 @@ pub(crate) fn unlinked_additions(doc: &Document) -> HashSet<u32> {
         {
             collect_refs(&o, &mut |r| stack.push(r));
         }
+    }
+    // The file's own unchanged objects: every reference they hold to an added number is a link
+    // the saved file will carry, so the addition it names is kept and walked like any other.
+    let unchanged: Vec<u32> = doc.object_numbers().into_iter().filter(|num| !doc.is_edited(*num)).collect();
+    for (_, o) in doc.scan_objects_subset(unchanged) {
+        let Ok(o) = o else { continue };
+        collect_refs(&o, &mut |r| {
+            if pending.contains_key(&r.num) {
+                stack.push(r);
+            }
+        });
     }
     while let Some(r) = stack.pop() {
         if let Some(o) = pending.remove(&r.num) {
@@ -578,8 +599,21 @@ fn renumber(o: &Object, map: &HashMap<ObjRef, u32>) -> Object {
     }
 }
 
-/// Classic xref table with one subsection per run of consecutive numbers (§7.5.4).
-fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>, include_zero: bool) {
+/// Classic xref table with one subsection per run of consecutive numbers (§7.5.4). Each row
+/// holds its offset in a fixed 10-digit field (§7.5.4, Table 17): a file larger than
+/// 9,999,999,999 bytes cannot be written as a table, and writing one anyway would shift every
+/// following row and corrupt the whole cross-reference section, so this refuses instead.
+const XREF_TABLE_OFFSET_LIMIT: u64 = 9_999_999_999;
+
+fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>, include_zero: bool) -> Result<(), CosError> {
+    if let Some((num, (off, _, _))) = offsets.iter().find(|(_, (off, _, _))| *off > XREF_TABLE_OFFSET_LIMIT) {
+        return Err(CosError::Syntax {
+            offset: 0,
+            detail: format!(
+                "object {num} sits at offset {off}, past the 10-digit cross-reference field; save with object streams (a cross-reference stream) instead"
+            ),
+        });
+    }
     out.extend_from_slice(b"xref\n");
     let mut all: Vec<(u32, (u64, u16, bool))> = offsets.iter().map(|(k, v)| (*k, *v)).collect();
     if include_zero {
@@ -592,7 +626,7 @@ fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>
     // (a missing `/ID`, or a caller edit of the trailer) is still written.
     if all.is_empty() {
         let _ = writeln!(out, "0 0");
-        return;
+        return Ok(());
     }
     let mut i = 0;
     while i < all.len() {
@@ -607,6 +641,7 @@ fn write_xref_table(out: &mut Vec<u8>, offsets: &BTreeMap<u32, (u64, u16, bool)>
         }
         i = j + 1;
     }
+    Ok(())
 }
 
 /// A cross-reference stream section (§7.5.8) that takes object number `num`, ending the file.
@@ -677,12 +712,30 @@ fn stamp_mod_date(doc: &mut Document, opts: &SaveOptions) {
         Some(Object::Ref(r)) => {
             let _ = doc.update_dict(r, |d| d.set(b"ModDate".to_vec(), date.clone()));
         }
+        // A direct `/Info` is updated where it is: replacing it with a fresh dictionary would
+        // drop the entries it carries (its `/Title`, `/Author`, …).
+        Some(Object::Dict(mut d)) => {
+            d.set(b"ModDate".to_vec(), date);
+            doc.trailer_mut().set(b"Info".to_vec(), Object::Dict(d));
+        }
         _ => {
             let mut info = Dict::new();
             info.set(b"ModDate".to_vec(), date);
             let r = doc.add(info);
             doc.trailer_mut().set(b"Info".to_vec(), Object::Ref(r));
         }
+    }
+}
+
+/// Give a direct `/Root` or `/Info` trailer dictionary an object number of its own, written as
+/// the indirect value a cross-reference entry can name (§7.5.5: the trailer's `/Root` and
+/// `/Info` are indirect references). A full rewrite walks objects from those references: kept
+/// direct, the catalog's pages and the whole `/Info` dictionary would be left out of the file.
+fn materialize_trailer_dicts(doc: &mut Document) {
+    for key in [&b"Root"[..], b"Info"] {
+        let Some(Object::Dict(d)) = doc.trailer().get(key).cloned() else { continue };
+        let r = doc.add(Object::Dict(d));
+        doc.trailer_mut().set(key.to_vec(), Object::Ref(r));
     }
 }
 
@@ -872,6 +925,22 @@ mod tests {
         let string = |bytes: &[u8]| Object::String(crate::PdfString { bytes: bytes.to_vec(), hex: true });
         let nowhere = Object::Ref(ObjRef::new(9_999, 0));
         assert_eq!(super::direct_id(&doc, &Object::Array(vec![nowhere, string(b"ab")])), Object::Array(vec![string(b""), string(b"ab")]));
+    }
+
+    /// A classic table's offset field is 10 digits wide: offsets past 9,999,999,999 must
+    /// fail the save instead of writing rows that misalign everything after them.
+    #[test]
+    fn a_classic_xref_table_refuses_offsets_past_the_ten_digit_field() {
+        let mut offsets = BTreeMap::from([(1, (9_999_999_999_u64, 0_u16, true))]);
+        let mut out = Vec::new();
+        write_xref_table(&mut out, &offsets, true).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("\n9999999999 00000 n \n"), "{}", String::from_utf8_lossy(&out));
+
+        offsets.insert(2, (XREF_TABLE_OFFSET_LIMIT + 1, 0, true));
+        let mut out = Vec::new();
+        let result = write_xref_table(&mut out, &offsets, true);
+        assert!(matches!(result, Err(CosError::Syntax { ref detail, .. }) if detail.contains("10-digit")), "{result:?}");
+        assert!(out.is_empty(), "no table is written at all");
     }
 
     use proptest::prelude::*;

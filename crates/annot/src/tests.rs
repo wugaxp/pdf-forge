@@ -1081,6 +1081,21 @@ fn urls_are_found_in_text() {
     assert_eq!(found, ["https://example.org/a?b=1", "http://www.rust-lang.org"]);
 }
 
+/// A run of "http://" prefixes with no dot holds no address. It is passed over once, not scanned
+/// again from each prefix in it (quadratic: minutes for this text), and what follows is found.
+#[test]
+fn a_long_run_without_an_address_is_scanned_once() {
+    let text = format!("{} www.example.org", "http://".repeat(200_000));
+    let chars: Vec<char> = text.chars().collect();
+    let start = std::time::Instant::now();
+    let found: Vec<String> = crate::links::find_urls(&chars).into_iter().map(|(_, u)| u).collect();
+    assert_eq!(found, ["http://www.example.org"]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+    let t: Vec<char> = "http://x.. or http://nodot, then a@b.cd".chars().collect();
+    let found: Vec<String> = crate::links::find_urls(&t).into_iter().map(|(_, u)| u).collect();
+    assert_eq!(found, ["mailto:a@b.cd"]);
+}
+
 #[test]
 fn common_email_addresses_become_mailto_links_with_source_character_ranges() {
     let source = "İ Contact ada.lovelace+forms@example.co.uk, browse HTTPS://EXAMPLE.ORG; or ask admin@example.org.";
@@ -2149,6 +2164,24 @@ fn link_listing_skips_repeated_refs_and_caps_web_address_text() {
     assert!(matches!(&all[0].action, links::LinkAction::Uri(u) if u.len() == 64 << 10));
 }
 
+/// Links to one page among many find it through one index, and an unsupported action's long name
+/// is described by its first 64 bytes, not copied whole into every link.
+#[test]
+fn link_listing_indexes_pages_and_cuts_long_action_names() {
+    let name = "N".repeat(1000);
+    let doc = doc_of(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+        "<< /Subtype /Link /Rect [0 0 1 1] /Dest [4 0 R /Fit] >>".into(),
+        format!("<< /Subtype /Link /Rect [0 0 1 1] /A << /S /{name} >> >>"),
+    ]);
+    let all = links::list(&doc);
+    assert_eq!(all[0].action, links::LinkAction::Page(1));
+    assert!(matches!(&all[1].action, links::LinkAction::Other(n) if n.len() == 64), "{:?}", all[1].action);
+}
+
 #[test]
 fn web_address_cap_counts_the_text_kept_after_conversion() {
     // 200 links sharing a 64 KiB address of invalid UTF-8: 12.5 MiB of bytes, each byte kept as a
@@ -2778,4 +2811,81 @@ fn indirect_typewriter_names_keep_outer_whitespace_in_summaries() {
     };
     check(&doc);
     check(&reopen(&doc));
+}
+
+/// Pages sharing one indirect `/Annots` array have it copied once by the consumers that visit each
+/// annotation once, not once per page.
+#[test]
+fn document_wide_scans_copy_a_shared_annots_array_once() {
+    let mut doc = fixture();
+    let root = ObjRef { num: 2, generation: 0 };
+    let mut note = Dict::new();
+    note.set(b"Type".to_vec(), Object::name("Annot"));
+    note.set(b"Subtype".to_vec(), Object::name("Text"));
+    note.set(b"Rect".to_vec(), Object::Array([10, 10, 30, 30].map(Object::Int).to_vec()));
+    let note = doc.add(note);
+    let shared = doc.add(Object::Array(std::iter::repeat_n(Object::Ref(note), 100).collect()));
+    let pages: Vec<Object> = (0..500)
+        .map(|_| {
+            let mut d = Dict::new();
+            d.set(b"Type".to_vec(), Object::name("Page"));
+            d.set(b"Annots".to_vec(), Object::Ref(shared));
+            Object::Ref(doc.add(d))
+        })
+        .collect();
+    doc.update_dict(root, |d| d.set(b"Kids".to_vec(), Object::Array(pages))).unwrap();
+    ANNOTS_ENTRIES_COPIED.with(|c| c.set(0));
+    assert!(!has_visible_fill_sign(&doc));
+    assert!(with_missing_appearances(&doc).is_some());
+    let copied = ANNOTS_ENTRIES_COPIED.with(std::cell::Cell::get);
+    assert!(copied <= 200, "{copied} annotation entries copied");
+}
+
+/// A drawing whose /InkList lists one stroke array over and over is refused once its points
+/// pass the cap, counted as each stroke is resolved, before they are collected or scaled.
+#[test]
+fn ink_points_are_counted_as_strokes_resolve() {
+    let numbers: String = (0..2000).map(|k| format!(" {}", k % 100)).collect();
+    let refs = " 5 0 R".repeat(501);
+    let doc_with = |refs: &str| {
+        doc_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".into(),
+            format!("<< /Type /Annot /Subtype /Ink /Rect [0 0 100 100] /InkList [{refs}] >>"),
+            format!("[{numbers}]"),
+        ])
+    };
+    // 501 × 1,000 points is under the cap: the points are read (this bare drawing then has no
+    // appearance it can be redrawn with, which is another matter).
+    let mut doc = doc_with(&refs);
+    let under = set_rect(&mut doc, 0, 0, [0.0, 0.0, 50.0, 50.0], &meta(""));
+    assert!(!matches!(&under, Err(AnnotError::Invalid(m)) if m.contains("points")), "{under:?}");
+    // 1,001 × 1,000 points is over it.
+    let mut doc = doc_with(&" 5 0 R".repeat(1001));
+    match set_rect(&mut doc, 0, 0, [0.0, 0.0, 50.0, 50.0], &meta("")) {
+        Err(AnnotError::Invalid(m)) => assert!(m.contains("more than 1000000 points"), "{m}"),
+        other => panic!("refused: {other:?}"),
+    }
+    match erase_ink(&mut doc, 0, 0, &[[1.0, 1.0]], 1.0, &meta("")) {
+        Err(AnnotError::Invalid(m)) => assert!(m.contains("more than 1000000 points"), "{m}"),
+        other => panic!("refused: {other:?}"),
+    }
+}
+
+/// The eraser's densified samples have a total: a tiny eraser over long strokes is refused
+/// instead of interpolating millions of points.
+#[test]
+fn the_eraser_densifies_within_a_total() {
+    let zigzag: String = (0..2100).map(|k| format!(" {} {}", if k % 2 == 0 { 0 } else { 5000 }, k)).collect();
+    let mut doc = doc_of(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".into(),
+        format!("<< /Type /Annot /Subtype /Ink /Rect [0 0 5000 2100] /InkList [[{zigzag}]] >>"),
+    ]);
+    match erase_ink(&mut doc, 0, 0, &[[1.0, 1.0]], 0.01, &meta("")) {
+        Err(AnnotError::Invalid(m)) => assert!(m.contains("too large to erase"), "{m}"),
+        other => panic!("refused: {other:?}"),
+    }
 }

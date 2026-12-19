@@ -32,6 +32,12 @@ use state::{SECTION_READS, held_bytes, objstm_member};
 use xref::XrefIndex;
 pub use xref::{Revision, XrefEntry};
 
+/// How many free object numbers [`Document::allocate_num`] may look at before giving up. A
+/// number space of 4 billion entries cannot be searched to exhaustion, so a run of occupied
+/// numbers this long (far beyond any real document, and the only way probing fails to find a
+/// gap quickly) is answered with an error instead of an endless loop.
+const MAX_ALLOC_PROBES: u32 = 1 << 20;
+
 #[derive(Clone)]
 pub struct Document {
     data: Arc<Vec<u8>>,
@@ -77,11 +83,29 @@ pub struct Document {
     /// The handler and `/Encrypt` object number that saves use, when encryption changed.
     out_security: Option<Arc<pdfcraft_crypt::SecurityHandler>>,
     out_encrypt_num: Option<u32>,
+    /// Set when [`Self::add`] found no free object number; saves refuse such a document
+    /// rather than write references that point nowhere.
+    alloc_error: Option<CosError>,
 }
 
 impl std::fmt::Debug for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Document").field("bytes", &self.data.len()).field("xref", &self.entries).field("edits", &self.overlay.len()).finish()
+    }
+}
+
+impl Document {
+    /// The error from the last [`Self::add`] that found no free object number, if any.
+    pub(crate) fn allocation_error(&self) -> Option<&CosError> {
+        self.alloc_error.as_ref()
+    }
+
+    /// Whether the required rewrite removes content (redaction, sanitize — the rewrites that
+    /// also give the file a new identifier). Such a rewrite is destructive: Undo must not be able
+    /// to write the removed content back as a later revision, so the edit history goes at the
+    /// save. A rewrite that only drops freed pages is not.
+    pub fn removes_content(&self) -> bool {
+        self.new_id
     }
 }
 

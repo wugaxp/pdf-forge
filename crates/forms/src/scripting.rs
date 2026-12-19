@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use pdfcraft_cos::{Document, ObjRef, Object, PdfString};
+use pdfcraft_cos::{Document, Object, PdfString};
 
 use crate::{Field, FieldKind, FieldValue, FormError, fields, flags};
 
@@ -202,11 +202,13 @@ pub fn document_scripts_named(doc: &Document) -> Vec<(String, String)> {
     // Kids stay unresolved on the stack, and each node is read once: a node listed many times,
     // or among its own kids, must not multiply the work.
     let mut stack = vec![tree];
-    let mut seen: HashSet<ObjRef> = HashSet::new();
+    // A node is counted by object number once it resolves: `5 0 R` and `5 1 R` are one node where
+    // both name it, and a reference whose generation the slot does not take names none.
+    let mut seen: HashSet<u32> = HashSet::new();
     let mut visited = 0;
     while let Some(raw) = stack.pop() {
         if let Object::Ref(r) = raw
-            && !seen.insert(r)
+            && seen.contains(&r.num)
         {
             continue;
         }
@@ -215,9 +217,30 @@ pub fn document_scripts_named(doc: &Document) -> Vec<(String, String)> {
             break;
         }
         let node = doc.resolve(&raw);
+        // A reference that names nothing is left uncounted: the node it shares a number with is
+        // still read by the reference that names it. One that resolves is read once.
+        if matches!(*node, Object::Null) {
+            continue;
+        }
+        if let Object::Ref(r) = raw {
+            seen.insert(r.num);
+        }
         let Some(d) = node.as_dict() else { continue };
-        if let Some(kids) = d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()) {
-            stack.extend(kids);
+        // A kids array shared by reference is read once, and what is scheduled counts as visited:
+        // nodes sharing one array can't multiply it. A reference that names nothing names no
+        // kids, and is left uncounted as a node's is.
+        let kids_entry = d.get(b"Kids");
+        if let Some(kids) = kids_entry
+            .filter(|k| !matches!(k, Object::Ref(r) if seen.contains(&r.num)))
+            .map(|k| doc.resolve(k))
+            .filter(|k| !matches!(&**k, Object::Null))
+            .and_then(|k| k.as_array().cloned())
+        {
+            if let Some(Object::Ref(r)) = kids_entry {
+                seen.insert(r.num);
+            }
+            let room = 10_000usize.saturating_sub(visited + stack.len());
+            stack.extend(kids.into_iter().take(room));
         }
         if let Some(pairs) = d.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_array().cloned()) {
             for pair in pairs.chunks(2) {

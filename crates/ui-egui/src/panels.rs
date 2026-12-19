@@ -36,6 +36,33 @@ pub(crate) enum Nav {
     Flash(usize, [f32; 4]),
 }
 
+/// The Fields panel's rows, kept per view until the document changes: building them made a map
+/// and sorted every field on every frame a large form was open.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Rows {
+    /// The edit generation of the document these rows were read at.
+    generation: u64,
+    /// By page ("Unplaced" first), each page's in tab order.
+    rows: Vec<(Option<usize>, right::FieldRows)>,
+}
+
+impl Rows {
+    /// The panel's rows for `fields`/`form`, kept in `selection` until the document changes.
+    fn of(
+        fields: &[pdfcraft_render::Field],
+        form: &[pdfcraft_engine::FormField],
+        generation: u64,
+        selection: &mut crate::prepare::PrepareView,
+    ) -> std::sync::Arc<Rows> {
+        if let Some(rows) = selection.field_rows.as_ref().filter(|rows| rows.generation == generation) {
+            return rows.clone();
+        }
+        let rows = std::sync::Arc::new(Rows { generation, rows: right::field_rows(fields, form) });
+        selection.field_rows = Some(rows.clone());
+        rows
+    }
+}
+
 pub fn human_size(n: usize) -> String {
     match n {
         n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),

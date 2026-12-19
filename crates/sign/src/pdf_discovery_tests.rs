@@ -290,6 +290,38 @@ fn overlay_cache_is_bounded_and_new_documents_take_the_fallback() {
     assert_eq!(scans(&cache), 4);
 }
 
+/// The parsed signed revisions are budgeted by bytes, not by entry count: one entry is a
+/// whole copy of the bytes a signature covers, so a large signed document must not be able to
+/// retain gigabytes of them.
+#[test]
+fn the_revision_cache_budgets_bytes_and_evicts_the_oldest() {
+    let doc = fixture(&[STAMP]);
+    let bytes = doc.bytes().clone();
+    let end = bytes.len();
+    let cache = DigestCache::default();
+
+    // A single revision longer than the whole budget is never cached.
+    cache.revisions.lock().unwrap().remember((REVISION_CACHE_BUDGET + 1, [1; 32]), doc.clone());
+    assert!(cache.revisions.lock().unwrap().map.is_empty());
+
+    // A cached revision occupying the whole budget is evicted, oldest first, when a fresh
+    // one no longer fits; the budget is never exceeded.
+    cache.revisions.lock().unwrap().remember((REVISION_CACHE_BUDGET, [2; 32]), doc.clone());
+    assert!(cache.revision(&doc, &bytes, end).is_some(), "a fresh revision is parsed and kept");
+    {
+        let cache = cache.revisions.lock().unwrap();
+        assert!(cache.map.contains_key(&(end, fingerprint(&bytes))), "the fresh revision is cached");
+        assert!(!cache.map.contains_key(&(REVISION_CACHE_BUDGET, [2; 32])), "the oldest entry made room");
+        assert!(cache.bytes <= REVISION_CACHE_BUDGET);
+    }
+    // Re-caching the same revision does not double-count its bytes.
+    cache.revision(&doc, &bytes, end);
+    let cache = cache.revisions.lock().unwrap();
+    assert_eq!(cache.map.len(), 1);
+    assert_eq!(cache.bytes, end);
+    assert_eq!(cache.order.len(), 1);
+}
+
 /// Local, read-only corpus diagnostic; intentionally separate from ordinary timing.
 /// The source PDF is never copied into the repository or written by this probe.
 #[test]
@@ -396,4 +428,25 @@ fn dss_evidence_decodes_each_stream_once_within_its_caps() {
     assert!(total <= MAX_DSS_BYTES, "{total}");
     assert!(ocsps.cut);
     assert!(DssEvidence::new(&doc, &dss, b"OCSPs").count() <= MAX_DSS_ENTRIES);
+}
+
+/// What the signed revision's signature permitted is read back from that revision; when it
+/// cannot be read back — the signature sits in no field and no `/Perms` there — the current,
+/// rewritable, revision does not speak for it, and the most restrictive level stands.
+#[test]
+fn the_signed_revisions_permissions_stand_and_what_cannot_be_read_fails_closed() {
+    let sig = "<< /Type /Sig /ByteRange [0 10 20 5] /Contents <00> /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P 2 /V 1.2 >> >>] >>";
+    // The certification the signed revision names in `/Perms` is read back as it was written.
+    let mut doc = fixture(&[sig]);
+    doc.update_dict(doc.root().unwrap(), |c| {
+        let mut perms = Dict::new();
+        perms.set(b"DocMDP".to_vec(), Object::Ref(ObjRef::new(3, 0)));
+        c.set(b"Perms".to_vec(), Object::Dict(perms));
+    })
+    .unwrap();
+    assert_eq!(signed_certification(Some(&doc), 25), Some(2));
+    // Nothing in the signed revision names it: the claim of the current revision, which a later
+    // one may have rewritten, is not taken over the most restrictive level.
+    assert_eq!(signed_certification(Some(&fixture(&[sig])), 25), Some(1));
+    assert_eq!(signed_certification(None, 25), Some(1));
 }

@@ -89,7 +89,13 @@ pub(crate) struct Element {
 pub(crate) fn elements(doc: &Document) -> Vec<Element> {
     let Some(root) = tree_root(doc) else { return Vec::new() };
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    // A reference is attempted once and an object number collected once: `4 0 R` and `4 1 R` name
+    // the same object where a damaged xref row makes both resolve, and must not be collected (with
+    // their children) once per alias. A reference whose generation the slot does not take names
+    // nothing and marks nothing: the element its number names is still collected by the reference
+    // that resolves (as in `document_scripts_named`).
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut tried: HashSet<ObjRef> = HashSet::new();
     let mut stack: Vec<(Object, Option<ObjRef>, Option<ObjRef>, usize)> =
         root.get(b"K").map(|k| vec![(k.clone(), None, None, 0)]).unwrap_or_default();
     while let Some((k, pg, parent, depth)) = stack.pop() {
@@ -99,10 +105,15 @@ pub(crate) fn elements(doc: &Document) -> Vec<Element> {
         match k {
             Object::Array(a) => stack.extend(a.into_iter().rev().map(|x| (x, pg, parent, depth))),
             Object::Ref(r) => {
-                if !seen.insert(r) {
+                if seen.contains(&r.num) || !tried.insert(r) {
                     continue;
                 }
-                let Some(d) = doc.get(r).as_dict().cloned() else { continue };
+                let node = doc.get(r);
+                if matches!(*node, Object::Null) {
+                    continue;
+                }
+                seen.insert(r.num);
+                let Some(d) = node.as_dict().cloned() else { continue };
                 if d.contains(b"S") {
                     let pg = d.get(b"Pg").and_then(Object::as_ref).or(pg);
                     if let Some(kids) = d.get(b"K") {
@@ -306,6 +317,42 @@ pub(crate) fn content_bboxes(doc: &Document, page: &Dict, ids: &HashSet<i64>) ->
     out
 }
 
+/// Bytes of document strings one listing (figures, tags, a tag's content) decodes and keeps in all.
+/// Many elements can name one large indirect string, and each would otherwise get a copy of it.
+pub(crate) const MAX_LISTED_TEXT: usize = 32 << 20;
+
+/// What is left of [`MAX_LISTED_TEXT`].
+pub(crate) struct TextBudget(usize);
+
+impl TextBudget {
+    pub(crate) fn new() -> Self {
+        TextBudget(MAX_LISTED_TEXT)
+    }
+
+    /// Spend `n` bytes: `false`, spending what is left, when they don't fit.
+    pub(crate) fn charge(&mut self, n: usize) -> bool {
+        let fits = n <= self.0;
+        self.0 = self.0.saturating_sub(n);
+        fits
+    }
+
+    /// The text of the string `key` holds, charged by the longer of its raw and decoded sizes
+    /// (nothing is decoded once the raw bytes alone don't fit). `None` past the allowance.
+    pub(crate) fn text(&mut self, doc: &Document, d: &Dict, key: &[u8]) -> Option<String> {
+        let o = doc.resolve(d.get(key)?);
+        self.string(o.as_string()?)
+    }
+
+    /// [`Self::text`] for a string already in hand.
+    pub(crate) fn string(&mut self, s: &PdfString) -> Option<String> {
+        if s.bytes.len() > self.0 {
+            return None;
+        }
+        let text = s.to_text();
+        self.charge(text.len().max(s.bytes.len())).then_some(text)
+    }
+}
+
 /// The figures, in document order.
 pub fn figures(doc: &Document) -> Vec<Figure> {
     let Some(root) = tree_root(doc) else { return Vec::new() };
@@ -328,10 +375,11 @@ pub fn figures(doc: &Document) -> Vec<Figure> {
     }
     let bounds: HashMap<usize, HashMap<i64, [f64; 4]>> =
         wanted.into_iter().filter_map(|(p, ids)| Some((p, content_bboxes(doc, &pages.get(p)?.dict, &ids)))).collect();
+    let mut text = TextBudget::new();
     figures
         .into_iter()
         .map(|(e, page)| {
-            let alt = e.dict.get(b"Alt").map(|o| doc.resolve(o)).and_then(|o| o.as_string().map(|s| s.to_text()));
+            let alt = text.text(doc, &e.dict, b"Alt");
             let on_page = page.and_then(|p| bounds.get(&p));
             let bbox = on_page.and_then(|b| mcids(doc, &e.dict).iter().filter_map(|id| b.get(id)).fold(None, |acc, b| Some(union(acc, *b))));
             Figure { obj: e.object, page, alt, bbox }

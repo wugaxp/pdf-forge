@@ -234,8 +234,8 @@ fn verify_signed_snapshot_reuse(h: &mut Harness<'static, PdfCraftApp>) {
     // The snapshot tab says what it is.
     h.get_by_label_contains("You are viewing the signed version of");
     // Closing a clean snapshot closes the tab with no save prompt. The bar's own
-    // Close is addressed from its message, because the tab chrome has a Close button
-    // with the same label.
+    // Close is addressed from its message: the tab chrome's close button is named
+    // for its tab ("Close …"), not just "Close".
     let label = h.get_by_label_contains("You are viewing the signed version of");
     let label_row = label.rect().y_range();
     let mut node = label;
@@ -616,7 +616,7 @@ fn windows_store_identity_does_not_ask_for_a_file_password() {
     h.run_steps(3);
     h.get_by_label("Sign as \"Store signer\"");
     assert_eq!(h.query_all_by_label("Digital ID password").count(), 0);
-    h.get_by_label("The key is in the Windows certificate store, which may ask to allow PdfCraft to use it.");
+    h.get_by_label("The key is in the Windows certificate store, which may ask to allow PDF Forge to use it.");
     support::outside_menus(&h, "Sign").click();
     h.run_steps(3);
     assert_eq!(h.state().dialog, Some(Dialog::Sign));

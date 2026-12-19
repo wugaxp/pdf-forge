@@ -707,3 +707,22 @@ fn start_up_and_the_panic_hook_never_use_eprintln() {
         offenders.join("\n")
     );
 }
+
+/// The update check is PDF Forge's own. The fork's app-side fetch asked `wugaxp/pdf-forge`'s
+/// latest release and only ever offered a page under the fork's releases page (anything else
+/// fell back to that list). The fetch is craft-update's now, which reads releases only from
+/// `UPDATE_APP`'s repository and builds the releases page from it, so the identity carries both
+/// guarantees. (Kept from `apps/pdfcraft/src/updates.rs::
+/// answers_are_read_and_only_our_release_pages_are_offered`, which the craft-update move deleted.)
+#[test]
+fn answers_are_read_and_only_our_release_pages_are_offered() {
+    assert_eq!(pdfcraft_ui_egui::UPDATE_APP.repo, "wugaxp/pdf-forge");
+    assert_eq!(pdfcraft_ui_egui::updates::RELEASES_PAGE, "https://github.com/wugaxp/pdf-forge/releases");
+}
+
+/// The check identifies PDF Forge to GitHub (the old fetch sent `PDF Forge/<version>`;
+/// craft-update's user agent names the app as `<name>/Update`, from the same identity).
+#[test]
+fn the_update_check_identifies_pdf_forge() {
+    assert_eq!(pdfcraft_ui_egui::UPDATE_APP.name, "PDF Forge");
+}

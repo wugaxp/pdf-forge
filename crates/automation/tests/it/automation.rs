@@ -2534,6 +2534,12 @@ fn protecting_through_tools() {
     let re = ok(&mut b, "doc_open", json!({ "path": "locked.pdf", "password": "open" }))["doc"].as_u64().unwrap();
     assert!(matches!(b.call("page_delete", &json!({ "doc": re, "pages": [1] })), Err(ToolError::Failed(_))));
     assert!(matches!(b.call("doc_unprotect", &json!({ "doc": re })), Err(ToolError::Failed(_))));
+    // Discarding while optimizing removes hidden information: a change the document forbids.
+    match b.call("doc_optimize", &json!({ "doc": re, "path": "small.pdf", "discard": ["metadata"] })) {
+        Err(ToolError::Failed(m)) => assert!(m.contains("don't allow changes"), "{m}"),
+        other => panic!("doc_optimize with discard is refused: {other:?}"),
+    }
+    assert!(!dir.join("small.pdf").exists());
     ok(&mut b, "comment_add", json!({ "doc": re, "page": 1, "type": "note", "at": [10, 10], "contents": "allowed" }));
     // Copying wasn't allowed either (#568): no text or images come out, though search works.
     for (tool, args) in [
@@ -2591,6 +2597,16 @@ fn copy_restricted_text_stays_in_the_document() {
         Err(ToolError::Failed(m)) => assert!(m.contains("don't allow copying"), "{m}"),
         other => panic!("ocr_words is refused: {other:?}"),
     }
+
+    // The inventories list the objects without their words, and emptying a line doesn't echo
+    // the neighbour that takes its number.
+    let objects = ok(&mut a, "object_list", json!({ "doc": re, "page": 1 }));
+    assert!(objects["count"].as_u64().unwrap() >= 1 && !objects.to_string().contains("Page"), "{objects}");
+    ok(&mut a, "page_add_text", json!({ "doc": re, "page": 1, "at": [20, 20], "text": "Page note" }));
+    let added = ok(&mut a, "content_list", json!({ "doc": re }));
+    assert!(added["count"] == 1 && added["items"][0].get("text").is_none(), "{added}");
+    let emptied = ok(&mut a, "text_edit", json!({ "doc": re, "page": 1, "line": 1, "text": "" }));
+    assert!(!emptied.to_string().contains("Page"), "{emptied}");
     if ok(&mut a, "ocr_status", json!({}))["available"] != true {
         eprintln!("skipped the OCR part: OCR models not installed");
         return;
@@ -4408,21 +4424,21 @@ fn creating_and_reducing_through_tools() {
 #[test]
 fn creating_from_text_refuses_what_the_font_cannot_draw() {
     let dir = workdir("create-undrawable");
-    std::fs::write(dir.join("kr.txt"), "ABC 제안서 시험").unwrap();
+    std::fs::write(dir.join("emoji.txt"), "ABC 😀").unwrap();
     let mut a = auto(&dir);
     let refused = |r: Result<Vec<Content>, ToolError>| match r {
-        Err(ToolError::InvalidArgs(m) | ToolError::Failed(m)) => assert!(m.contains("U+C81C"), "{m}"),
+        Err(ToolError::InvalidArgs(m) | ToolError::Failed(m)) => assert!(m.contains("U+1F600"), "{m}"),
         other => panic!("expected a refusal, got {other:?}"),
     };
-    assert!(matches!(a.call("doc_create", &json!({ "from": "text", "text": "ABC 제안서 시험" })), Err(ToolError::InvalidArgs(_))));
-    refused(a.call("doc_create", &json!({ "from": "text", "text": "ABC 제안서 시험" })));
-    refused(a.call("doc_create", &json!({ "from": "text", "path": "kr.txt" })));
+    assert!(matches!(a.call("doc_create", &json!({ "from": "text", "text": "ABC 😀" })), Err(ToolError::InvalidArgs(_))));
+    refused(a.call("doc_create", &json!({ "from": "text", "text": "ABC 😀" })));
+    refused(a.call("doc_create", &json!({ "from": "text", "path": "emoji.txt" })));
     // WinAnsi characters, line breaks and tabs are still fine.
     let d = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Price: 5 € at café\r\n\tnext\u{c}page two" }))["doc"].as_u64().unwrap();
     assert_eq!(page_text(&mut a, d).len(), 2);
     // #959: page_add_text refuses it too.
     let doc = ok(&mut a, "doc_create", json!({ "from": "blank" }))["doc"].as_u64().unwrap();
-    refused(a.call("page_add_text", &json!({ "doc": doc, "page": 1, "text": "ABC 제안서 시험", "at": [20, 20] })));
+    refused(a.call("page_add_text", &json!({ "doc": doc, "page": 1, "text": "ABC 😀", "at": [20, 20] })));
 }
 
 #[test]
@@ -9198,6 +9214,59 @@ fn thai_text_through_tools_saves_reopens_extracts_and_renders() {
 }
 
 #[test]
+fn chinese_text_through_tools_saves_reopens_extracts_and_renders() {
+    let dir = workdir("chinese-content");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({"path": "a.pdf"}))["doc"].as_u64().unwrap();
+    let text = "你好，世界！这是一段简体中文测试。";
+    let args = json!({"doc": doc, "page": 1, "text": text, "at": [10, 20], "width": 240, "size": 12});
+    if pdfcraft_fonts::document_chinese_font().is_none() {
+        assert!(a.call("page_add_text", &args).unwrap_err().to_string().contains("Chinese"));
+        assert_eq!(ok(&mut a, "content_list", json!({"doc": doc}))["count"], 0);
+        return;
+    }
+    ok(&mut a, "page_add_text", args);
+    assert!(page_text(&mut a, doc)[0].contains(text), "{:?}", page_text(&mut a, doc));
+    ok(&mut a, "doc_save", json!({"doc": doc, "path": "chinese.pdf"}));
+    let reopened = ok(&mut a, "doc_open", json!({"path": "chinese.pdf"}))["doc"].as_u64().unwrap();
+    assert_eq!(ok(&mut a, "content_list", json!({"doc": reopened}))["items"][0]["text"], text);
+    assert!(page_text(&mut a, reopened)[0].contains(text));
+    let found = ok(&mut a, "text_find", json!({"doc": reopened, "query": "简体中文"}));
+    assert_eq!(found["matches"].as_array().map(Vec::len), Some(1), "{found}");
+    let rendered = a.call("page_render", &json!({"doc": reopened, "page": 1, "dpi": 144})).unwrap();
+    assert!(rendered.iter().any(|c| matches!(c, Content::Png { data, width, height } if !data.is_empty() && *width > 0 && *height > 0)));
+    ok(&mut a, "content_update", json!({"doc": reopened, "page": 1, "index": 1, "text": "你好，世界！已更新"}));
+    assert!(page_text(&mut a, reopened)[0].contains("已更新"));
+}
+
+#[test]
+fn traditional_chinese_text_through_tools_uses_the_hant_face() {
+    let dir = workdir("traditional-chinese-content");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({"path": "a.pdf"}))["doc"].as_u64().unwrap();
+    let text = "繁體中文的測試文字，包含標點。";
+    let args = json!({"doc": doc, "page": 1, "text": text, "at": [10, 20], "width": 240, "size": 12, "chinese": "hant"});
+    if pdfcraft_fonts::document_chinese_font().is_none() && pdfcraft_fonts::document_traditional_chinese_font().is_none() {
+        assert!(a.call("page_add_text", &args).unwrap_err().to_string().contains("Chinese"));
+        assert_eq!(ok(&mut a, "content_list", json!({"doc": doc}))["count"], 0);
+        return;
+    }
+    ok(&mut a, "page_add_text", args);
+    assert_eq!(ok(&mut a, "content_list", json!({"doc": doc}))["items"][0]["chinese"], "hant");
+    assert!(page_text(&mut a, doc)[0].contains(text), "{:?}", page_text(&mut a, doc));
+    ok(&mut a, "doc_save", json!({"doc": doc, "path": "traditional.pdf"}));
+    let reopened = ok(&mut a, "doc_open", json!({"path": "traditional.pdf"}))["doc"].as_u64().unwrap();
+    // The choice travels with the item through save and reopen.
+    assert_eq!(ok(&mut a, "content_list", json!({"doc": reopened}))["items"][0]["chinese"], "hant");
+    assert!(page_text(&mut a, reopened)[0].contains(text));
+    let found = ok(&mut a, "text_find", json!({"doc": reopened, "query": "繁體中文"}));
+    assert_eq!(found["matches"].as_array().map(Vec::len), Some(1), "{found}");
+    // Switching to Simplified forms is an edit like any other.
+    ok(&mut a, "content_update", json!({"doc": reopened, "page": 1, "index": 1, "chinese": "hans"}));
+    assert_eq!(ok(&mut a, "content_list", json!({"doc": reopened}))["items"][0]["chinese"], "hans");
+}
+
+#[test]
 fn hebrew_text_through_tools_saves_reopens_extracts_and_renders() {
     let dir = workdir("hebrew-content");
     let mut a = auto(&dir);
@@ -10539,6 +10608,37 @@ fn page_render_draws_stamps_without_an_appearance() {
     let custom = ink(170, 290);
     let grey = custom.iter().filter(|p| p[0].abs_diff(p[1]) < 24 && p[1].abs_diff(p[2]) < 24).count();
     assert!(grey > 100 && grey == custom.len(), "an unknown name is a grey placeholder: {grey} of {}", custom.len());
+}
+
+#[test]
+fn deleting_one_radio_widget_through_tools_preserves_group_and_undo_redo() {
+    let dir = workdir("delete-radio-widget");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    for (x, export) in [(20, "S"), (40, "M"), (60, "L")] {
+        ok(
+            &mut a,
+            "form_add_field",
+            json!({ "doc": doc, "page": 1, "type": "radio", "rect": [x, 100, x + 14, 114], "group": "size", "export": export }),
+        );
+    }
+    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "size": "L" } }));
+    let fields = |a: &mut Automation, doc: u64| ok(a, "form_fields", json!({ "doc": doc }))["fields"][0].clone();
+    ok(&mut a, "form_delete_field", json!({ "doc": doc, "field": "size", "widget": 2 }));
+    let size = fields(&mut a, doc);
+    assert_eq!((size["options"].clone(), size["value"].clone()), (json!(["S", "L"]), json!("L")));
+    for widget in [0, 3, -1] {
+        let error = a.call("form_delete_field", &json!({ "doc": doc, "field": "size", "widget": widget }));
+        assert!(matches!(error, Err(ToolError::InvalidArgs(_))), "widget {widget}: {error:?}");
+    }
+    ok(&mut a, "edit_undo", json!({ "doc": doc }));
+    assert_eq!(fields(&mut a, doc)["options"], json!(["S", "M", "L"]));
+    ok(&mut a, "edit_redo", json!({ "doc": doc }));
+    assert_eq!(fields(&mut a, doc)["options"], json!(["S", "L"]));
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "deleted-radio.pdf" }));
+    let saved = ok(&mut a, "doc_open", json!({ "path": "deleted-radio.pdf" }))["doc"].as_u64().unwrap();
+    assert_eq!(fields(&mut a, saved)["options"], json!(["S", "L"]));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

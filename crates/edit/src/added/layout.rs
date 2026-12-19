@@ -1,4 +1,4 @@
-use super::types::{AddedImage, AddedText};
+use super::types::{AddedImage, AddedText, ChineseForm, Family};
 use super::{
     Content, Document, EditError, GlyphError, Level, ObjRef, Object, ParagraphBidiInfo, ShapedCluster, ShapedScript, shape_arabic, shape_hebrew,
     shape_thai,
@@ -40,31 +40,42 @@ pub(super) fn wrapped(t: &AddedText) -> Vec<(String, bool, usize)> {
         // Arabic or Hebrew: laid out with the bidirectional algorithm and shaped.
         let rtl_script = para.chars().any(|c| is_arabic(c) || is_hebrew(c));
         let thai = para.chars().any(is_thai);
-        if thai
+        let cjk = para.chars().any(is_cjk);
+        // Japanese kana wrap between characters like Chinese. Korean is written with spaces
+        // between words, so it wraps at them like Latin text.
+        let kana = para.chars().any(is_kana);
+        let hangul = para.chars().any(is_hangul);
+        if (thai || cjk || kana)
             && !rtl_script
-            && let Ok(lines) = thai_lines(t, para, width)
+            && let Ok(lines) = cluster_lines(t, para, width)
         {
             out.extend(lines.into_iter().map(|line| (line, false, index)));
             continue;
         }
         let rtl = rtl_script && unicode_bidi::get_base_direction(para) == unicode_bidi::Direction::Rtl;
-        // Arabic words are shaped one by one (joining stops at spaces), so a line's width is the
-        // sum of its words' and shaping stays linear in the paragraph's length. The space is the
-        // paragraph's; a space between Latin words is drawn in the item's font, a few hundredths
-        // of an em apart.
-        let measure = |s: &str| if rtl_script || thai { shaped_width(t, s, rtl) } else { latin_width(t, s) };
+        // Arabic, Thai, Japanese and Korean words are shaped one by one (joining stops at spaces),
+        // so a line's width is the sum of its words' and shaping stays linear in the paragraph's
+        // length. The space is the paragraph's; a space between Latin words is drawn in the item's
+        // font, a few hundredths of an em apart.
+        let shaped_measure = rtl_script || thai || kana || hangul;
+        let measure = |s: &str| if shaped_measure { shaped_width(t, s, rtl) } else { latin_width(t, s) };
         let space = measure(" ");
         let (mut line, mut line_w) = (String::new(), 0.0);
+        // Widths add up (the standard-14 widths have no kerning), so each word is measured once
+        // and appended in place: a line that never fills (negative character spacing) stays
+        // linear instead of being copied and measured again for every word.
         for word in para.split(' ') {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            let candidate_w =
-                if rtl_script || thai { if line.is_empty() { measure(word) } else { line_w + space + measure(word) } } else { measure(&candidate) };
+            let word_w = measure(word);
+            let candidate_w = if line.is_empty() { word_w } else { line_w + space + word_w };
             if !line.is_empty() && candidate_w > width {
                 out.push((std::mem::take(&mut line), rtl, index));
-                line = word.to_string();
-                line_w = measure(word);
+                line.push_str(word);
+                line_w = word_w;
             } else {
-                line = candidate;
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
                 line_w = candidate_w;
             }
         }
@@ -73,17 +84,19 @@ pub(super) fn wrapped(t: &AddedText) -> Vec<(String, bool, usize)> {
     out
 }
 
-/// Thai wrapping at shaped cluster boundaries never detaches a tone/vowel mark from its base.
+/// Thai and Chinese wrapping at shaped cluster boundaries: never detaches a Thai tone/vowel mark
+/// from its base, and lets Chinese break between any two characters. Latin runs stay whole words.
 /// This is glyph-safe wrapping, not dictionary-based Thai word segmentation.
-fn thai_lines(t: &AddedText, para: &str, width: f64) -> Result<Vec<String>, EditError> {
+fn cluster_lines(t: &AddedText, para: &str, width: f64) -> Result<Vec<String>, EditError> {
     let (pieces, _) = shaped_layout(t, para, false)?;
     let mut atoms = Vec::new();
     for piece in pieces {
         match piece {
             Piece::Shaped(clusters) => atoms.extend(clusters.into_iter().map(|c| (c.text, c.advance * t.size + t.char_spacing))),
-            Piece::Latin(s) => atoms.extend(s.chars().map(|c| {
-                let text = c.to_string();
-                let w = latin_width(t, &text);
+            // Keep Latin words together; the trailing space belongs to the atom before the next.
+            Piece::Latin(s) => atoms.extend(s.split_inclusive(' ').map(|word| {
+                let text = word.to_string();
+                let w = latin_width(t, word);
                 (text, w)
             })),
         }
@@ -106,6 +119,80 @@ pub(super) fn is_thai(c: char) -> bool {
     matches!(u32::from(c), 0x0E00..=0x0E7F)
 }
 
+/// Chinese characters and punctuation that the `Hans`/`Hant` craft-fonts faces draw: Han
+/// ideographs, CJK radicals and punctuation, compatibility ideographs and full-width forms.
+/// Kana and Hangul are outside it: `is_kana` and `is_hangul` route them to the Japanese and
+/// Korean paths.
+pub(super) fn is_cjk(c: char) -> bool {
+    let u = u32::from(c);
+    // Half-width katakana and kana look like CJK punctuation by range but are not Chinese.
+    if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F) {
+        return false;
+    }
+    matches!(
+        u,
+        0x2E80..=0x2EFF // CJK radicals supplement
+            | 0x2F00..=0x2FDF // Kangxi radicals
+            | 0x3000..=0x303F // CJK symbols and punctuation
+            | 0x31C0..=0x31EF // CJK strokes
+            | 0x3400..=0x4DBF // CJK extension A
+            | 0x4E00..=0x9FFF // CJK unified ideographs
+            | 0xF900..=0xFAFF // CJK compatibility ideographs
+            | 0xFE30..=0xFE4F // CJK compatibility forms
+            | 0xFF00..=0xFFEF // full-width and half-width forms
+            | 0x20000..=0x2FA1F // extensions B–F and compatibility supplement
+            | 0x30000..=0x3134F // extension G
+    )
+}
+
+/// Japanese kana: hiragana, katakana (full and half width), the small-katakana block and the
+/// voiced sound marks. A text with any of them is Japanese, so its kanji take the Japanese face.
+pub(super) fn is_kana(c: char) -> bool {
+    matches!(u32::from(c), 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
+}
+
+/// Korean Hangul: syllables, the modern, compatibility and extended Jamo blocks, and the
+/// half-width forms.
+pub(super) fn is_hangul(c: char) -> bool {
+    matches!(u32::from(c), 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF | 0xFFA0..=0xFFDC)
+}
+
+/// The CJK face a text's ideographs and kana take: kana make it Japanese (kanji beside them
+/// included), Hangul makes it Korean, and text with neither takes the Chinese face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CjkFlavor {
+    Chinese,
+    Japanese,
+    Korean,
+}
+
+pub(super) fn cjk_flavor(text: &str) -> CjkFlavor {
+    if text.chars().any(is_kana) {
+        CjkFlavor::Japanese
+    } else if text.chars().any(is_hangul) {
+        CjkFlavor::Korean
+    } else {
+        CjkFlavor::Chinese
+    }
+}
+
+/// The shaped script `c` takes in a text of `flavor`, or `None` when it is not CJK text (it is
+/// then drawn in the item's standard or shaped non-CJK font).
+fn cjk_script(c: char, flavor: CjkFlavor, chinese: ChineseForm, serif: bool, bold: bool) -> Option<ShapedScript> {
+    match flavor {
+        CjkFlavor::Japanese if is_kana(c) || is_cjk(c) => Some(ShapedScript::Jpan { serif, bold }),
+        CjkFlavor::Korean if is_hangul(c) => Some(ShapedScript::Kore),
+        // Han characters in Korean text (hanja) keep the Chinese face: the Korean face need not
+        // carry them.
+        CjkFlavor::Korean if is_cjk(c) => Some(ShapedScript::Cjk),
+        CjkFlavor::Chinese if is_cjk(c) => Some(match chinese {
+            ChineseForm::Simplified => ShapedScript::Cjk,
+            ChineseForm::Traditional => ShapedScript::Hant,
+        }),
+        _ => None,
+    }
+}
+
 /// Arabic letters, marks, digits and punctuation: an item with any of them is shaped with the
 /// craft-fonts Arabic face.
 pub(super) fn is_arabic(c: char) -> bool {
@@ -119,9 +206,9 @@ pub(super) fn is_hebrew(c: char) -> bool {
 }
 
 /// The first character of `t` that would be drawn as `?`: outside WinAnsiEncoding and not drawn
-/// with the craft-fonts Arabic (#125) or Hebrew (#128) face, or Arabic or Hebrew that the face can't
-/// draw (or that has no face to draw it). Page-content tools refuse such text; the Add-text editor
-/// keeps it open.
+/// with the craft-fonts CJK, Arabic (#125) or Hebrew (#128) face, or a character one of those
+/// faces can't draw (or that has no face to draw it). Page-content tools refuse such text; the
+/// Add-text editor keeps it open.
 pub fn first_undrawable(t: &AddedText) -> Option<char> {
     if t.text.chars().any(is_thai) {
         if let Some(c) = t.text.chars().find(|c| is_thai(*c) && !pdfcraft_fonts::thai_has(*c)) {
@@ -129,6 +216,18 @@ pub fn first_undrawable(t: &AddedText) -> Option<char> {
         }
         let rest = AddedText { text: t.text.chars().filter(|c| !is_thai(*c)).collect(), ..t.clone() };
         return first_undrawable(&rest);
+    }
+    // CJK that the text's face lacks (or every CJK character when there is no face).
+    let flavor = cjk_flavor(&t.text);
+    let serif = t.family == Family::Times;
+    if let Some(c) = t.text.chars().find(|c| match cjk_script(*c, flavor, t.chinese, serif, t.bold) {
+        Some(ShapedScript::Cjk) => !pdfcraft_fonts::cjk_has(*c),
+        Some(ShapedScript::Hant) => !pdfcraft_fonts::hant_has(*c),
+        Some(ShapedScript::Jpan { serif, bold }) => !pdfcraft_fonts::japanese_has(serif, bold, *c),
+        Some(ShapedScript::Kore) => !pdfcraft_fonts::korean_has(*c),
+        _ => false,
+    }) {
+        return Some(c);
     }
     // Arabic or Hebrew that nothing can draw: there's no face, or the face lacks it.
     if let Some(c) =
@@ -151,11 +250,29 @@ pub fn first_undrawable(t: &AddedText) -> Option<char> {
     })
 }
 
-/// Whether `t` has Arabic or Hebrew that its craft-fonts face draws (so `draw` lays it out with
-/// [`draw_shaped`]).
+/// Whether `t` has CJK, Arabic or Hebrew that its craft-fonts face draws (so `draw` lays it
+/// out with [`draw_shaped`]).
 fn shaped_by_a_face(t: &AddedText) -> bool {
+    let flavor = cjk_flavor(&t.text);
+    let serif = t.family == Family::Times;
+    let cjk = match flavor {
+        CjkFlavor::Chinese => {
+            let face = match t.chinese {
+                ChineseForm::Simplified => pdfcraft_fonts::document_chinese_font().is_some(),
+                ChineseForm::Traditional => {
+                    pdfcraft_fonts::document_traditional_chinese_font().is_some() || pdfcraft_fonts::document_chinese_font().is_some()
+                }
+            };
+            face && t.text.chars().any(is_cjk)
+        }
+        CjkFlavor::Japanese => {
+            pdfcraft_fonts::document_japanese_font_for_style(serif, t.bold).is_some() && t.text.chars().any(|c| is_kana(c) || is_cjk(c))
+        }
+        CjkFlavor::Korean => pdfcraft_fonts::document_korean_font().is_some() && t.text.chars().any(is_hangul),
+    };
     (pdfcraft_fonts::document_arabic_font().is_some() && t.text.chars().any(is_arabic))
         || (pdfcraft_fonts::document_hebrew_font(false).is_some() && t.text.chars().any(is_hebrew))
+        || cjk
 }
 
 /// An Arabic character the face shapes and draws (U+061C, a direction mark, is dropped).
@@ -201,6 +318,9 @@ pub(super) fn shaped_layout(t: &AddedText, line: &str, rtl: bool) -> Result<(Vec
     let base = if rtl { Level::rtl() } else { Level::ltr() };
     let info = ParagraphBidiInfo::new(line, Some(base));
     let (levels, runs) = info.visual_runs(0..line.len());
+    // The CJK face a line's characters take; the item's family picks the Japanese style.
+    let flavor = cjk_flavor(line);
+    let serif = t.family == Family::Times;
     let mut pieces = Vec::new();
     for run in runs {
         let run_rtl = levels.get(run.start).is_some_and(Level::is_rtl);
@@ -214,6 +334,8 @@ pub(super) fn shaped_layout(t: &AddedText, line: &str, rtl: bool) -> Result<(Vec
             let after_hebrew = segments.last().is_some_and(|(kind, _)| *kind == Some(ShapedScript::Hebrew));
             let script = if is_thai(c) {
                 Some(ShapedScript::Thai)
+            } else if let Some(script) = cjk_script(c, flavor, t.chinese, serif, t.bold) {
+                Some(script)
             } else if is_hebrew(c) || (run_rtl && after_hebrew && !c.is_alphanumeric() && pdfcraft_fonts::hebrew_has(c)) {
                 Some(ShapedScript::Hebrew)
             } else if is_arabic(c) || (run_rtl && !c.is_alphanumeric() && pdfcraft_fonts::arabic_has(c)) {
@@ -235,6 +357,10 @@ pub(super) fn shaped_layout(t: &AddedText, line: &str, rtl: bool) -> Result<(Vec
                     ShapedScript::Arabic => shape_arabic(&s, run_rtl).map_err(|e| arabic_error(e, &s))?,
                     ShapedScript::Hebrew => shape_hebrew(&s, run_rtl).map_err(|e| hebrew_error(e, &s))?,
                     ShapedScript::Thai => shape_thai(&s).map_err(|e| thai_error(e, &s))?,
+                    ShapedScript::Cjk => pdfcraft_fonts::shape_cjk(&s).map_err(|e| cjk_error(e, &s))?,
+                    ShapedScript::Hant => pdfcraft_fonts::shape_hant(&s).map_err(|e| cjk_error(e, &s))?,
+                    ShapedScript::Jpan { serif, bold } => pdfcraft_fonts::shape_japanese(&s, serif, bold).map_err(|e| japanese_error(e, &s))?,
+                    ShapedScript::Kore => pdfcraft_fonts::shape_korean(&s).map_err(|e| korean_error(e, &s))?,
                 };
                 Piece::Shaped(shaped)
             } else if run_rtl {
@@ -288,6 +414,36 @@ pub(super) fn thai_error(e: GlyphError, text: &str) -> EditError {
         }
         GlyphError::Missing => format!("the Thai font can't show \"{text}\""),
         GlyphError::TooComplex => "the Thai glyphs are too complex; use a shorter text box".into(),
+    })
+}
+
+pub(super) fn cjk_error(e: GlyphError, text: &str) -> EditError {
+    EditError::Invalid(match e {
+        GlyphError::NoFont => {
+            "Chinese text needs a Chinese font in this build; rebuild with CRAFT_FONTS_DIR pointing to craft-fonts with a Hans face".into()
+        }
+        GlyphError::Missing => format!("the Chinese font can't show \"{text}\""),
+        GlyphError::TooComplex => "the Chinese glyphs are too complex; use a shorter text box".into(),
+    })
+}
+
+pub(super) fn japanese_error(e: GlyphError, text: &str) -> EditError {
+    EditError::Invalid(match e {
+        GlyphError::NoFont => {
+            "Japanese text needs a Japanese font in this build; rebuild with CRAFT_FONTS_DIR pointing to craft-fonts with a Jpan face".into()
+        }
+        GlyphError::Missing => format!("the Japanese font can't show \"{text}\""),
+        GlyphError::TooComplex => "the Japanese glyphs are too complex; use a shorter text box".into(),
+    })
+}
+
+pub(super) fn korean_error(e: GlyphError, text: &str) -> EditError {
+    EditError::Invalid(match e {
+        GlyphError::NoFont => {
+            "Korean text needs a Korean font in this build; rebuild with CRAFT_FONTS_DIR pointing to craft-fonts with a Kore face".into()
+        }
+        GlyphError::Missing => format!("the Korean font can't show \"{text}\""),
+        GlyphError::TooComplex => "the Korean glyphs are too complex; use a shorter text box".into(),
     })
 }
 

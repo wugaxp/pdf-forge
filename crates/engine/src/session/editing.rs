@@ -17,6 +17,72 @@ fn deletes_pages(edit: &Edit) -> bool {
     }
 }
 
+/// Whether a certification signature's DocMDP level allows `edit`: P=1 none, P=2 form filling
+/// and signing, P=3 also annotations and links.
+pub(crate) fn certification_allows(edit: &Edit, level: u8) -> bool {
+    fn form(edit: &Edit) -> bool {
+        match edit {
+            Edit::SetFieldValue { .. } | Edit::ResetForm { .. } | Edit::ApplyScriptChanges { .. } => true,
+            Edit::Batch { edits, .. } => edits.iter().all(form),
+            _ => false,
+        }
+    }
+    fn annotation(edit: &Edit) -> bool {
+        match edit {
+            Edit::AddAnnotation(_)
+            | Edit::AddMeasurement(_)
+            | Edit::AddCustomStamp { .. }
+            | Edit::DeleteAnnotation { .. }
+            | Edit::SetAnnotationContents { .. }
+            | Edit::ReplyToAnnotation { .. }
+            | Edit::SetAnnotationStatus { .. }
+            | Edit::MarkAnnotation { .. }
+            | Edit::LockAnnotation { .. }
+            | Edit::MoveAnnotation { .. }
+            | Edit::ReshapeAnnotation { .. }
+            | Edit::ResizeAnnotation { .. }
+            | Edit::StyleAnnotation { .. }
+            | Edit::FillAnnotation { .. }
+            | Edit::FontSizeAnnotation { .. }
+            | Edit::SetAnnotationInfo { .. }
+            | Edit::ReplaceText { .. }
+            | Edit::EraseInk { .. }
+            | Edit::SetMeasurementScale { .. }
+            | Edit::AddLink { .. }
+            | Edit::SetLink { .. }
+            | Edit::DeleteLink { .. }
+            | Edit::RemoveLinks { .. }
+            | Edit::AddLinks { .. } => true,
+            Edit::Batch { edits, .. } => edits.iter().all(annotation),
+            _ => false,
+        }
+    }
+    match level {
+        1 => false,
+        2 => form(edit),
+        3 => form(edit) || annotation(edit),
+        _ => true,
+    }
+}
+
+/// The most restrictive DocMDP level of the document's signed certification signatures: a
+/// document can carry more than one, and the strictest one governs what may follow.
+pub(crate) fn certification_level(doc: &Document) -> Option<u8> {
+    doc.signatures.iter().filter(|s| s.signed).filter_map(|s| s.certify).min()
+}
+
+/// Signing or timestamping changes the file even when it adds no visible content; P=1 forbids it.
+pub(crate) fn check_certification_signature(doc: &Document, action: &str) -> Result<(), EditError> {
+    let Some(level) = certification_level(doc) else { return Ok(()) };
+    if level == 1 { Err(EditError::Certification(level, action.to_owned())) } else { Ok(()) }
+}
+
+/// A certification signature is a write barrier, not only a post-hoc verdict.
+pub(crate) fn check_certification(doc: &Document, edit: &Edit) -> Result<(), EditError> {
+    let Some(level) = certification_level(doc) else { return Ok(()) };
+    if certification_allows(edit, level) { Ok(()) } else { Err(EditError::Certification(level, edit.label().as_str().to_owned())) }
+}
+
 impl Session {
     /// Apply an edit. On success the previous state is undoable and the view data is refreshed.
     pub fn apply(&mut self, id: DocId, edit: Edit) -> Result<(), EditError> {
@@ -25,6 +91,7 @@ impl Session {
         let js_off = self.js_off;
         let xfa_time_scale = self.xfa_time_scale.unwrap_or(1);
         let doc = self.doc_mut(id)?;
+        check_certification(doc, &edit)?;
         doc.edit_notices.clear();
         let name = doc.name.clone();
         let is_xfa = doc.info.xfa.is_some();
@@ -69,15 +136,15 @@ impl Session {
         }
         cx.renamed_fields.clear();
         cx.redaction_overlays.clear();
+        cx.redaction_marks.clear();
         // `next` is a copy: if the edit fails or crashes, the document is unchanged.
         guard(|| run_edit(&mut next, &edit, &mut cx))
             .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))))?;
         // Redaction removed what its own interpreter places under the marks. The marks were drawn
-        // over the page as the renderer shows it, so the renderer has the last word.
-        if let Edit::ApplyRedactions { pages } = &edit {
-            let marks: Vec<pdfcraft_redact::Mark> =
-                pdfcraft_redact::marks(&editor.cos).into_iter().filter(|m| pages.as_ref().is_none_or(|p| p.contains(&m.page))).collect();
-            guard(|| shown_under_redactions(&next, &marks, &cx.redaction_overlays, &doc.info.pages, doc.password.as_deref()))
+        // over the page as the renderer shows it, so the renderer has the last word: on every
+        // apply the edit ran, a batch's included.
+        if !cx.redaction_marks.is_empty() {
+            guard(|| shown_under_redactions(&next, &cx.redaction_marks, &cx.redaction_overlays, &doc.info.pages, doc.password.as_deref()))
                 .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))))?;
         }
         // Renamed fields are said, not slipped in: a repair-log note (with the caveat that
@@ -319,8 +386,13 @@ impl Session {
             return Self::refresh_links(doc);
         }
         // Metadata edits keep the renderer, which holds the working file anyway.
-        if scope != Scope::Metadata {
+        let reuse_pool = Self::can_reuse_pool(doc);
+        if scope != Scope::Metadata && !reuse_pool {
             Self::release_working(doc);
+        }
+        #[cfg(test)]
+        if scope != Scope::Metadata && reuse_pool {
+            check_refresh_panic();
         }
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         // Comment edits, and form edits (a script may change annotation properties), may change
@@ -341,16 +413,21 @@ impl Session {
             doc.info.file_size = bytes.len();
             #[cfg(test)]
             check_refresh_panic();
-            if !doc.signatures.is_empty() {
-                let signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
-                doc.signatures = Arc::new(signatures);
-            }
+            // Read again on every refresh: `check_certification` reads this list, so it is never
+            // kept as it was for a document it no longer describes.
+            doc.signatures = Arc::new(signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache));
             doc.bytes = bytes;
             return Ok(());
         }
-        let mut form = pdfcraft_forms::fields(&editor.cos);
-        xfa::mark_script_buttons(&editor.cos, &mut form);
-        let form = Arc::new(form);
+        // Comment edits do not touch the form: reading every field here made a comment update
+        // pay a full field-tree walk, and a large form pay it on every edit.
+        let form = if scope == Scope::Form {
+            let mut form = pdfcraft_forms::fields(&editor.cos);
+            xfa::mark_script_buttons(&editor.cos, &mut form);
+            Some(Arc::new(form))
+        } else {
+            None
+        };
         match scope {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
@@ -359,6 +436,7 @@ impl Session {
                 doc.links = OnceLock::new();
             }
             Scope::Form => {
+                let Some(form) = form.as_ref() else { return Ok(()) };
                 // PERF: keystroke path, index once. A linear find per field is O(F^2);
                 // forms reach 10k fields.
                 let mut by_name = std::collections::HashMap::with_capacity(form.len());
@@ -377,6 +455,7 @@ impl Session {
                         };
                     }
                 }
+                doc.form = Arc::clone(form);
             }
             Scope::Links => return Self::refresh_links(doc),
             // Handled above; kept as a full refresh so the match stays total.
@@ -385,11 +464,15 @@ impl Session {
             Scope::Content => return Self::refresh_content(doc, None),
         }
         doc.info.file_size = bytes.len();
-        doc.form = form;
-        let signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes);
+        let signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
+        let needs_display = !doc.info.annotations.is_empty() || !doc.form.is_empty() || pdfcraft_forms::need_appearances(&editor.cos);
+        doc.display = if needs_display { display_bytes(Some(editor), &bytes) } else { bytes.clone() };
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        if reuse_pool {
+            doc.renderer.replace_bytes(doc.display.clone(), display_config(&doc.config));
+        } else {
+            doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        }
         doc.bytes = bytes;
         Ok(())
     }
@@ -429,7 +512,14 @@ impl Session {
     /// from undo/redo, re-reads both: always correct, rarely paid). The cached display
     /// appearances are kept: content edits leave every annotation dictionary alone.
     fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
-        Self::release_working(doc);
+        let reuse_pool = Self::can_reuse_pool(doc);
+        if !reuse_pool {
+            Self::release_working(doc);
+        }
+        #[cfg(test)]
+        if reuse_pool {
+            check_refresh_panic();
+        }
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         let bytes = if editor.cos.is_modified() {
@@ -437,17 +527,25 @@ impl Session {
         } else {
             editor.cos.bytes().clone()
         };
-        // The edit must still leave a file the viewer can open; anything else rolls back above.
-        pdfcraft_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))?;
+        // The page tree must still be readable; the full hayro parse is left to the renderer
+        // that consumes these bytes, instead of running on every content edit.
+        if pdfcraft_model::pages(&editor.cos).len() != doc.info.pages.len() {
+            return Err(EditError::Reopen("the edit changed the page count".into()));
+        }
         let (touches_added, touches_marks) = Self::content_refresh_lists(edit);
         if touches_added || touches_marks {
             doc.marker_scan = OnceLock::new();
         }
         doc.info.file_size = bytes.len();
-        let signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes);
+        let signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
+        let needs_display = !doc.info.annotations.is_empty() || !doc.form.is_empty() || pdfcraft_forms::need_appearances(&editor.cos);
+        doc.display = if needs_display { display_bytes(Some(editor), &bytes) } else { bytes.clone() };
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        if reuse_pool {
+            doc.renderer.replace_bytes(doc.display.clone(), display_config(&doc.config));
+        } else {
+            doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        }
         doc.bytes = bytes;
         doc.fonts_stale = true;
         Ok(())
@@ -477,6 +575,14 @@ impl Session {
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
     }
 
+    /// Keeping a pool's threads and parser is cheap for ordinary documents; for a very large
+    /// one the old pool would hold another copy of the file while the new one is written.
+    const POOL_REUSE_LIMIT: usize = 16 << 20;
+
+    fn can_reuse_pool(doc: &Document) -> bool {
+        !doc.renderer.is_inline() && doc.display.len() <= Self::POOL_REUSE_LIMIT
+    }
+
     /// Rebuild working bytes, inspection and renderer from the current edit state.
     pub(crate) fn refresh(doc: &mut Document) -> Result<(), EditError> {
         Self::refresh_with_indexes(doc, true, true)
@@ -493,7 +599,14 @@ impl Session {
         if let Some(editor) = doc.editor.as_mut() {
             editor.appearances.clear();
         }
-        Self::release_working(doc);
+        let reuse_pool = Self::can_reuse_pool(doc);
+        if !reuse_pool {
+            Self::release_working(doc);
+        }
+        #[cfg(test)]
+        if reuse_pool {
+            check_refresh_panic();
+        }
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         let bytes = if editor.cos.is_modified() {
@@ -529,9 +642,14 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
-        doc.display = display_bytes(Some(editor), &bytes);
+        let needs_display = !doc.info.annotations.is_empty() || !doc.form.is_empty() || pdfcraft_forms::need_appearances(&editor.cos);
+        doc.display = if needs_display { display_bytes(Some(editor), &bytes) } else { bytes.clone() };
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        if reuse_pool {
+            doc.renderer.replace_bytes(doc.display.clone(), display_config(&doc.config));
+        } else {
+            doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        }
         doc.bytes = bytes;
         Ok(())
     }

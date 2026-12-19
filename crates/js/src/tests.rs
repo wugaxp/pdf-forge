@@ -1,4 +1,5 @@
 use super::*;
+use crate::run::{MAX_SCRIPT_WORKERS, take_script_slot};
 
 fn fields() -> Vec<FieldState> {
     let mut agree = FieldState::new("agree", FieldType::CheckBox, vec![]);
@@ -29,6 +30,36 @@ fn calculate_scripts_read_fields_and_set_the_value() {
     assert_eq!(o.error, None);
     assert_eq!(o.value, "50");
     assert!(o.rc);
+}
+
+/// A script worker holds one slot in the cap from before it is spawned until it is done: the
+/// taking is one atomic step, so however many runs race, the cap stands and the next is refused
+/// while every slot is held (several runaway scripts hold them longest).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_worker_takes_one_slot_and_gives_it_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let taken = AtomicUsize::new(0);
+    let mut held = 0;
+    while take_script_slot(&taken, MAX_SCRIPT_WORKERS) {
+        held += 1;
+    }
+    assert_eq!(held, MAX_SCRIPT_WORKERS, "the cap is taken a slot at a time");
+    assert!(!take_script_slot(&taken, MAX_SCRIPT_WORKERS), "every slot held: the next is refused");
+    // A worker that is done gives its slot back, and one more fits again.
+    taken.fetch_sub(1, Ordering::AcqRel);
+    assert!(take_script_slot(&taken, MAX_SCRIPT_WORKERS));
+}
+
+/// An array of field values copies each entry: one long string listed many times is held to
+/// the run's byte budget, not copied once per listing.
+#[test]
+fn an_array_of_values_stops_at_the_byte_budget() {
+    let fill = "var s = 'x'; while (s.length < 65536) s += s; var a = []; for (var i = 0; i < N; i++) a.push(s); getField('qty').value = a;";
+    let o = go(&fill.replace('N', "600"), &Event::field("Calculate", "total", ""));
+    assert!(o.error.as_deref().is_some_and(|e| e.contains("bytes of text")), "{:?}", o.error);
+    let o = go(&fill.replace('N', "400"), &Event::field("Calculate", "total", ""));
+    assert_eq!(o.error, None);
 }
 
 #[test]
@@ -792,6 +823,24 @@ mod xfa_model {
         assert_eq!(o.result.as_deref(), Some("7"));
     }
 
+    /// A copy of a subform costs its nodes, names and SOMs: instances of one with a long name
+    /// stop at the run's byte budget, well before the instance cap.
+    #[test]
+    fn instances_of_a_subform_with_long_names_stop_at_the_byte_budget() {
+        let mut f = form();
+        let table = &mut f.children[0].children[4];
+        assert_eq!(table.name, "table");
+        for row in &mut table.children {
+            row.children.push(field(&"n".repeat(1 << 20), "", "", false));
+        }
+        let ev = XfaEvent { activity: "click".into(), target: "form1[0].page1[0].go[0]".into(), ..Default::default() };
+        let o = run_xfa("for (var i = 0; i < 100; i++) table._row.addInstance(1); table._row.count", &ev, &XfaDoc::default(), &f, Limits::default());
+        assert_eq!(o.error, None, "{:?}", o.error);
+        let count: usize = o.result.as_deref().unwrap_or_default().parse().expect("a count");
+        assert!((3..50).contains(&count), "{count} instances");
+        assert_eq!(o.effects.iter().filter(|e| matches!(e, XfaEffect::AddInstance { .. })).count(), count - 2);
+    }
+
     #[test]
     fn field_names_never_shadow_javascript_builtins() {
         let mut f = form();
@@ -1273,6 +1322,10 @@ mod formcalc {
 
     #[test]
     fn date2num_rejects_days_past_the_end_of_the_month() {
+        // A month name is read from the text's next few characters only, whatever follows.
+        let serial = calc(r#"Date2Num("2024-09-01")"#);
+        assert_eq!(calc(r#"Date2Num("September 1, 2024, and a note that runs on", "MMMM D, YYYY")"#), serial);
+        assert_eq!(calc(r#"Date2Num("Sep 1, 2024", "MMM D, YYYY")"#), serial);
         assert_eq!(calc(r#"Date2Num("2023-02-30")"#), "0");
         assert_eq!(calc(r#"Date2Num("31/04/2024", "DD/MM/YYYY")"#), "0");
         assert_eq!(calc(r#"Date2Num("2023-02-29")"#), "0");

@@ -1,4 +1,3 @@
-use super::find::Follow;
 use super::{
     Arc, Color32, DocInfo, DocView, HashSet, PRINT_TAG, PT, PageText, Range, RenderPool, RenderRequest, RequestKind, TextureHandle, TextureOptions,
     device_pixels,
@@ -78,6 +77,63 @@ pub(super) fn rgba_bytes(width: usize, height: usize) -> usize {
 pub(super) fn texture_bytes(tex: &TextureHandle) -> usize {
     let [w, h] = tex.size();
     rgba_bytes(w, h)
+}
+
+/// The raster caches' byte totals (thumbs, pages, tiles) with the entry counts they were counted
+/// at. Computed once and kept across a frame's uploads, updated where rasters join and leave the
+/// caches: folding over every cached texture for every uploaded raster was work per upload. The
+/// counts keep the totals honest: caches changed outside those paths (an edit drops rasters
+/// directly) no longer match them and are counted again at once, instead of letting stale totals
+/// admit past the budget.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CacheBytes {
+    bytes: (usize, usize, usize),
+    counted: (usize, usize, usize),
+}
+
+impl CacheBytes {
+    /// The totals for the caches as they are now.
+    pub(super) fn count(view: &DocView) -> Self {
+        Self {
+            bytes: (
+                view.thumbs.values().fold(0usize, |n, p| n.saturating_add(texture_bytes(&p.tex))),
+                view.pages.values().fold(0usize, |n, p| n.saturating_add(texture_bytes(&p.tex))),
+                view.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex))),
+            ),
+            counted: (view.thumbs.len(), view.pages.len(), view.tiles.len()),
+        }
+    }
+
+    /// The totals as they are now: counted again when the caches changed outside the upload
+    /// paths and no longer match the counts this was taken at.
+    pub(super) fn now(self, view: &DocView) -> Self {
+        let counted = (view.thumbs.len(), view.pages.len(), view.tiles.len());
+        if self.counted == counted { self } else { Self::count(view) }
+    }
+
+    /// The totals `bytes` add up to after the upload paths' own removals, with the counts the
+    /// caches have now.
+    pub(super) fn after(bytes: (usize, usize, usize), view: &DocView) -> Self {
+        Self { bytes, counted: (view.thumbs.len(), view.pages.len(), view.tiles.len()) }
+    }
+
+    /// A raster of `bytes` that joined the thumbs cache.
+    pub(super) fn add_thumb(&mut self, bytes: usize) {
+        self.bytes.0 = self.bytes.0.saturating_add(bytes);
+        self.counted.0 += 1;
+    }
+
+    /// A raster of `bytes` that joined the pages cache.
+    pub(super) fn add_page(&mut self, bytes: usize) {
+        self.bytes.1 = self.bytes.1.saturating_add(bytes);
+        self.counted.1 += 1;
+    }
+
+    /// A raster of `bytes` that joined the tiles cache.
+    pub(super) fn add_tile(&mut self, bytes: usize) {
+        self.bytes.2 = self.bytes.2.saturating_add(bytes);
+        self.counted.2 += 1;
+    }
 }
 
 /// Visible grid rows, plus one adjacent row in either direction. Work is independent of
@@ -196,8 +252,17 @@ impl DocView {
         // took over stays in control. `document_changed` clamps `current`; if the view no longer
         // sits where the automatic choice left it, `follow_page` ends it.
         if let Some(f) = self.find.as_mut() {
+            // Keep the user's place across a document-wide refresh when the same match is still
+            // present after the text is read again. A page-level change may already have saved
+            // the identity; do not overwrite it with the shifted one.
+            f.restore = f.restore.take().or_else(|| f.current.and_then(|c| f.matches.get(c).cloned()));
+            // Every page is read again, so every page is searched again for the query: the
+            // results wait for the re-extracted text, while the remembered match keeps the
+            // reader's place until it resolves.
             f.matches.clear();
             f.current = None;
+            f.truncated = false;
+            f.scanned.clear();
         }
     }
 
@@ -233,6 +298,12 @@ impl DocView {
         if self.selection.is_some_and(|s| s.page == page) {
             self.selection = None;
         }
+        // Its text is read again, so the page is searched again for the query: its matches
+        // describe text that is gone.
+        if let Some(f) = self.find.as_mut() {
+            f.scanned.remove(&page);
+        }
+        self.drop_find_page(page);
     }
 
     /// A page's thumbnail texture, when rendered.
@@ -290,6 +361,8 @@ impl DocView {
         self.thumb_demand.clear();
         self.frame_queue.clear();
         self.frame_visible.clear();
+        // The totals describe this frame's caches; demand and eviction have not run yet.
+        self.cache_bytes = None;
     }
 
     pub(crate) fn need_thumbnail(&mut self, page: usize, visible: bool) {
@@ -487,15 +560,13 @@ impl DocView {
     /// Drop text layers nothing can still need. Every visited page's text used to stay
     /// cached for the session. Keep visible, selected and matched pages plus the nearest
     /// prefetch window; evicted pages re-extract on revisit. (Count window only: unlike
-    /// rasters there is no byte budget here.) While a search is active keep everything:
-    /// demand still wants every page, so evicting would re-request evicted pages each
-    /// frame and churn the workers. Failures are never evicted either: they cost nothing
-    /// to remember, and evicting one would re-request and re-fail it every frame.
+    /// rasters there is no byte budget here.) While a search is active the window still
+    /// applies: the search has scanned the pages it drops (`Find::scanned`), so evicting
+    /// them does not re-request them and churn the workers. Failures are never evicted
+    /// either: they cost nothing to remember, and evicting one would re-request and re-fail
+    /// it every frame.
     fn retain_text_layers(&mut self) {
         if self.texts.len() <= MAX_CACHED_TEXT_PAGES {
-            return;
-        }
-        if self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
             return;
         }
         let mut keep: HashSet<usize> = self.frame_visible.clone();
@@ -507,6 +578,8 @@ impl DocView {
         }
         let mut rest: Vec<usize> = self.texts.keys().filter(|p| !keep.contains(*p)).copied().collect();
         rest.sort_by_key(|p| p.abs_diff(self.current));
+        // While searching, matched pages stay for context; the rest are bounded like any other
+        // text. Their pages are in `Find::scanned`, so eviction does not queue them again.
         keep.extend(rest.into_iter().take(MAX_CACHED_TEXT_PAGES));
         self.texts.retain(|p, _| keep.contains(p));
     }
@@ -522,7 +595,9 @@ impl DocView {
             return;
         }
         let queue = self.prepare_render_queue(info, ctx.pixels_per_point());
-        if queue != self.last_queue {
+        // An edit may replace the pool's document and clear its queue; `last_queue` still holds
+        // the old demand, so re-send it even when the demand itself did not change.
+        if queue != self.last_queue || (pool.queue_is_empty() && !queue.is_empty()) {
             pool.set_queue(queue.clone());
             self.last_queue = queue;
         }
@@ -569,19 +644,20 @@ impl DocView {
                 None => {
                     log::warn!("page {} text: {}", r.request.page + 1, r.error.unwrap_or_default());
                     self.text_failed.insert(r.request.page);
+                    // No text to search: the page counts as searched for the query, and its
+                    // matches go with its text. A failure is not the reader's navigation and
+                    // never reveals a match: the view stays exactly where it was, an automatic
+                    // choice keeps following its anchor, and a later layer can still bring the
+                    // anchor's match.
+                    let page_count = self.page_count;
+                    let viewed = self.current;
                     if let Some(f) = self.find.as_mut() {
-                        let previous = f.current.and_then(|c| f.matches.get(c).cloned());
-                        let follow = f.follow_page(self.current);
+                        f.scanned.insert(r.request.page);
+                        let previous = f.restore.clone().or_else(|| f.current.and_then(|c| f.matches.get(c).cloned()));
+                        let follow = f.follow_page(viewed);
                         f.matches.retain(|(p, _)| *p != r.request.page);
-                        match follow {
-                            // An automatic choice keeps following its anchor; a failure never
-                            // flashes, so the view stays exactly where it was.
-                            Follow::Active(from) => f.current = f.first_at_or_after(from),
-                            Follow::Ended | Follow::Never => {
-                                let preserved = previous.as_ref().and_then(|k| f.matches.iter().position(|m| m == k));
-                                f.current = preserved.or_else(|| f.first_at_or_after(self.current));
-                            }
-                        }
+                        // A failure never reveals: `reselect` returns no page to show.
+                        let _ = f.reselect(page_count, viewed, previous, follow, false);
                     }
                 }
             }
@@ -614,6 +690,9 @@ impl DocView {
             let key = (page, r.request.tag, t.x, t.y);
             let tex = ctx.load_texture(format!("tile-{:?}-{page}-{}-{}", self.id, t.x, t.y), img, TextureOptions::LINEAR);
             self.tiles.insert(key, tex);
+            if let Some(t) = self.cache_bytes.as_mut() {
+                t.add_tile(bytes);
+            }
             self.stale_tiles.remove(&key);
             if !self.stale_tiles.iter().any(|k| k.0 == page) {
                 self.forms.unbaked.retain(|(_, p)| *p != page);
@@ -635,10 +714,16 @@ impl DocView {
         } else if r.request.tag & THUMB_TAG != 0 {
             let tex = ctx.load_texture(format!("thumb-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
             self.thumbs.insert(page, PageTex { tag: r.request.tag, tex });
+            if let Some(t) = self.cache_bytes.as_mut() {
+                t.add_thumb(bytes);
+            }
             self.stale_thumbs.remove(&page);
         } else {
             let tex = ctx.load_texture(format!("page-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
             self.pages.insert(page, PageTex { tag: r.request.tag, tex });
+            if let Some(t) = self.cache_bytes.as_mut() {
+                t.add_page(bytes);
+            }
             self.signature_drag.page_received(page);
             self.move_background.page_received(page);
             if !self.page_out_of_date(page) {
@@ -664,17 +749,30 @@ impl DocView {
         if req.tag & (GRID_TAG | PRINT_TAG) != 0 {
             return true;
         }
+        // The caches' byte totals for this frame, kept across its uploads and updated where
+        // rasters join and leave them: folding over every cached texture for every uploaded
+        // raster was work per upload. [`CacheBytes::now`] counts them again at once when the
+        // caches changed outside those paths, instead of letting the totals drift past the
+        // budget.
+        let totals = self.cache_bytes.unwrap_or_default().now(self);
+        self.cache_bytes = Some(totals);
+        let (thumb_bytes, page_bytes, tile_bytes) = totals.bytes;
         if let Some(t) = req.tile {
             let key = (req.page, req.tag, t.x, t.y);
-            self.tiles.remove(&key);
-            let retained = self.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex)));
-            visible || bytes <= TILE_BYTES.saturating_sub(retained)
+            let removed = self.tiles.remove(&key).map_or(0usize, |tex| texture_bytes(&tex));
+            let taken = CacheBytes::after((thumb_bytes, page_bytes, tile_bytes.saturating_sub(removed)), self);
+            self.cache_bytes = Some(taken);
+            visible || bytes <= TILE_BYTES.saturating_sub(tile_bytes.saturating_sub(removed))
         } else {
             let thumb = req.tag & THUMB_TAG != 0;
             let page_limit = self.on_screen_page_budget(if visible { bytes } else { 0 }, Some(req.page));
-            let (cache, limit) = if thumb { (&mut self.thumbs, THUMB_BYTES) } else { (&mut self.pages, page_limit) };
-            cache.remove(&req.page);
-            let mut retained = cache.values().fold(0usize, |n, p| n.saturating_add(texture_bytes(&p.tex)));
+            let (total, limit) = if thumb { (thumb_bytes, THUMB_BYTES) } else { (page_bytes, page_limit) };
+            let (replaced, cache) = if thumb {
+                (self.thumbs.remove(&req.page).map_or(0usize, |p| texture_bytes(&p.tex)), &mut self.thumbs)
+            } else {
+                (self.pages.remove(&req.page).map_or(0usize, |p| texture_bytes(&p.tex)), &mut self.pages)
+            };
+            let mut retained = total.saturating_sub(replaced);
             // A zoom/DPI change can temporarily retain larger stale images than the new
             // demand estimates. Evict those first, then let the current demand refill them.
             let on_screen = |p: &usize| !thumb && self.frame_visible.contains(p);
@@ -690,6 +788,9 @@ impl DocView {
                     retained = retained.saturating_sub(texture_bytes(&old.tex));
                 }
             }
+            let totals = if thumb { (retained, page_bytes, tile_bytes) } else { (thumb_bytes, retained, tile_bytes) };
+            let taken = CacheBytes::after(totals, self);
+            self.cache_bytes = Some(taken);
             visible || bytes <= limit.saturating_sub(retained)
         }
     }

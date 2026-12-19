@@ -169,6 +169,7 @@ fn reading_presets_follow_appearance_and_do_not_change_the_interface_theme() {
         assert_eq!(h.query_by_label("Original").is_some(), expected.params.is_none());
     }
     if let Ok(path) = std::env::var("PDFCRAFT_READING_SHOT") {
+        let _gpu = crate::gpu();
         h.render().unwrap().save(path).unwrap();
     }
 }

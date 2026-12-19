@@ -210,8 +210,10 @@ pub struct Stream {
     pub raw: Bytes,
 }
 
-/// Upper bound for a single decoded stream (decompression-bomb defence).
-pub const MAX_DECODED: usize = 1 << 30;
+/// Default bound for one decoded stream. It is deliberately below 1 GiB: a small compressed
+/// stream can otherwise expand to a process-killing allocation. Callers that know a larger
+/// stream is legitimate can pass an explicit budget.
+pub const MAX_DECODED: usize = 512 << 20;
 
 /// The most an image's `/JBIG2Globals` stream may decode to: the symbol and pattern dictionaries an
 /// encoder shares between pages, themselves coded, so far less than any stream may decode to
@@ -339,6 +341,12 @@ impl Stream {
     pub fn decoded_strict(&self) -> Result<Vec<u8>, CosError> {
         let decode = |chain: &[(Filter, Params)], data: &[u8], max| pdfcraft_filters::decode(chain, data, max).map(|v| (v, 0)).map_err(|e| (e, 0));
         self.decode_chain(MAX_DECODED, decode).map(|(v, _)| v).map_err(|(e, _)| CosError::Filter(e.to_string()))
+    }
+
+    /// [`Stream::decoded_strict`] for a caller with less than [`MAX_DECODED`] left to spend:
+    /// decoding past `max` bytes (in any filter stage) is an error.
+    pub fn decoded_strict_within(&self, max: usize) -> Result<Vec<u8>, CosError> {
+        self.decoded_strict_within_counted(max).map(|(v, _)| v).map_err(|(e, _)| CosError::Filter(e.to_string()))
     }
 
     /// [`Stream::decoded_strict`] bounded by `max` and counted like
@@ -605,6 +613,13 @@ mod tests {
         for max in [0, 2] {
             assert!(matches!(stream.decoded_within(max), Err(CosError::Filter(_))));
         }
+    }
+
+    #[test]
+    fn strict_decoding_is_bounded_by_the_callers_remaining_allowance() {
+        let stream = Stream::flate(Dict::new(), &vec![0u8; 1 << 20]);
+        assert!(matches!(stream.decoded_strict_within(1000), Err(CosError::Filter(_))));
+        assert_eq!(stream.decoded_strict_within(1 << 20).map(|v| v.len()).ok(), Some(1 << 20));
     }
 
     #[test]

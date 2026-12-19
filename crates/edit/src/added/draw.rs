@@ -1,7 +1,8 @@
 use super::layout::{
-    Piece, arabic_error, hebrew_error, is_arabic, is_hebrew, is_thai, latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,
+    Piece, arabic_error, cjk_error, hebrew_error, is_arabic, is_cjk, is_hangul, is_hebrew, is_kana, is_thai, japanese_error, korean_error,
+    latin_width, norm, shaped_layout, text_rect, thai_error, wrapped,
 };
-use super::types::{AddedText, Align, Family};
+use super::types::{AddedText, Align, ChineseForm, Family};
 use super::{
     Content, Dict, Document, EditError, GlyphError, GlyphOutline, HashMap, HashSet, ObjRef, Object, PdfString, ShapedCluster, ShapedScript, Stream,
     align_code, literal, matrix_number, n, shaped_glyph, win_ansi,
@@ -37,9 +38,10 @@ fn placed(t: &AddedText, r: [f64; 4], paragraphs: &[usize], i: usize, w: f64, sp
     (x, tw)
 }
 
-/// Draw a text item that has Arabic, Hebrew or Thai in it. Each line is laid out in display order; their glyphs
-/// come from Type 3 fonts drawn from the craft-fonts face's outlines (no font file is embedded),
-/// with a ToUnicode map for copy and search. Other text uses the item's standard font.
+/// Draw a text item that has Chinese, Arabic, Hebrew or Thai in it. Each line is laid out in
+/// display order; their glyphs come from Type 3 fonts drawn from the craft-fonts face's outlines
+/// (no font file is embedded), with a ToUnicode map for copy and search. Other text uses the
+/// item's standard font.
 fn draw_shaped(doc: &mut Document, t: &AddedText, taken: &Dict, fonts: &mut Dict, out: &mut Vec<u8>) -> Result<(), EditError> {
     let laid = wrapped(t)
         .into_iter()
@@ -84,6 +86,9 @@ pub(super) fn draw_laid_shaped(
                     ShapedScript::Arabic => arabic_error(e, &c.text),
                     ShapedScript::Hebrew => hebrew_error(e, &c.text),
                     ShapedScript::Thai => thai_error(e, &c.text),
+                    ShapedScript::Cjk | ShapedScript::Hant => cjk_error(e, &c.text),
+                    ShapedScript::Jpan { .. } => japanese_error(e, &c.text),
+                    ShapedScript::Kore => korean_error(e, &c.text),
                 })?);
             }
         }
@@ -220,6 +225,9 @@ fn type3_shaped(doc: &mut Document, clusters: &[&ShapedCluster], outlines: &Hash
                 ShapedScript::Arabic => "Arabic",
                 ShapedScript::Hebrew => "Hebrew",
                 ShapedScript::Thai => "Thai",
+                ShapedScript::Cjk | ShapedScript::Hant => "Chinese",
+                ShapedScript::Jpan { .. } => "Japanese",
+                ShapedScript::Kore => "Korean",
             },
             |f| f.family,
         ),
@@ -282,7 +290,17 @@ pub(super) fn draw(doc: &mut Document, c: &Content, view: [f64; 6], taken: &Dict
             let mut fonts = Dict::new();
             fonts.set(name.clone().into_bytes(), Object::Dict(font));
             let face_or_new = |has: fn(char) -> bool, face: bool| t.text.chars().any(has) && (face || !existing);
+            let japanese = pdfcraft_fonts::document_japanese_font_for_style(t.family == Family::Times, t.bold).is_some();
+            let chinese = match t.chinese {
+                ChineseForm::Simplified => pdfcraft_fonts::document_chinese_font().is_some(),
+                ChineseForm::Traditional => {
+                    pdfcraft_fonts::document_traditional_chinese_font().is_some() || pdfcraft_fonts::document_chinese_font().is_some()
+                }
+            };
             if t.text.chars().any(is_thai)
+                || face_or_new(is_cjk, chinese)
+                || face_or_new(is_kana, japanese)
+                || face_or_new(is_hangul, pdfcraft_fonts::document_korean_font().is_some())
                 || face_or_new(is_arabic, pdfcraft_fonts::document_arabic_font().is_some())
                 || face_or_new(is_hebrew, pdfcraft_fonts::document_hebrew_font(false).is_some())
             {
@@ -364,6 +382,9 @@ pub(super) fn params(c: &Content) -> Dict {
             d.set(b"Rect".to_vec(), arr(&text_rect(t)));
             if t.char_spacing != 0.0 {
                 d.set(b"CharSpacing".to_vec(), Object::Real(t.char_spacing));
+            }
+            if t.chinese == ChineseForm::Traditional {
+                d.set(b"Chinese".to_vec(), Object::name("Hant"));
             }
         }
         Content::Image(i) => {

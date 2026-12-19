@@ -10,7 +10,7 @@
 //!   cleared in a copy of the image (or the image is removed when its codec can't be re-encoded);
 //!   inline images under a region are removed;
 //! - vectors: fully covered paths are removed; partly covered ones are clipped so nothing shows
-//!   inside the regions; shadings are clipped the same way;
+//!   inside the regions; a shading whose clip can reach a region is removed;
 //! - form XObjects under a region are rewritten recursively into new objects (copy-on-write, so
 //!   other pages using the original are untouched).
 //!
@@ -30,8 +30,108 @@ mod layers;
 mod prune;
 
 use layers::strip_hidden_layers;
-use prune::{clip_out, extgstate_font, prune_form_resources};
+use prune::{extgstate_font, prune_form_resources};
 pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns};
+
+/// Fail closed when a reachable object still names a stream in `replaced` (one this pass
+/// rewrote) without drawing it. A structure-tree `/MCR` that was not repointed, a name tree, a
+/// catalog key or `/PieceInfo` keeps the removed text in the saved file through the old stream.
+/// A page's `/Contents` draws it (another page may share it, and is not under a mark there), and
+/// a resource dictionary names it entry by entry, as [`unlink_doomed`] leaves those.
+pub(crate) fn check_replaced_unreachable(doc: &Document, replaced: &HashSet<ObjRef>) -> Result<(), RedactError> {
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    // The `/Contents` of every page: they draw the stream, however many pages list it.
+    let mut drawn: HashSet<ObjRef> = HashSet::new();
+    for p in pdfcraft_model::pages(doc) {
+        let Some(c) = p.dict.get(b"Contents") else { continue };
+        match &*doc.resolve(c) {
+            Object::Array(a) => drawn.extend(a.iter().filter_map(Object::as_ref)),
+            _ => drawn.extend(c.as_ref()),
+        }
+    }
+    // What a full save walks — everything reachable from the trailer — is what lands in the
+    // saved file; anything it does not reach it drops. Each object is read once.
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    let mut queue: Vec<ObjRef> = Vec::new();
+    let trailer = doc.trailer();
+    for key in [&b"Root"[..], b"Info", b"Encrypt"] {
+        queue.extend(trailer.reference(key));
+    }
+    for (key, value) in trailer.iter() {
+        if !trailer_key_rewritten(key) && stale_reference(value, replaced, &drawn, false, false, 0, &mut queue) {
+            return Err(RedactError::ReplacedStreamReachable);
+        }
+    }
+    while let Some(r) = queue.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        // A document this large cannot be shown clean here: refuse rather than report success.
+        if seen.len() > 1_000_000 {
+            return Err(RedactError::ReplacedStreamReachable);
+        }
+        let o = doc.get(r);
+        if matches!(*o, Object::Null) {
+            continue;
+        }
+        if stale_reference(&o, replaced, &drawn, false, false, 0, &mut queue) {
+            return Err(RedactError::ReplacedStreamReachable);
+        }
+    }
+    Ok(())
+}
+
+/// Trailer keys a full rewrite generates itself (as `pdfcraft_cos`'s writer does); everything
+/// else is copied, so objects reachable only through them land in the saved file too.
+fn trailer_key_rewritten(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"Size" | b"Prev" | b"XRefStm" | b"Type" | b"W" | b"Index" | b"Filter" | b"DecodeParms" | b"Length" | b"Root" | b"Info" | b"Encrypt" | b"ID"
+    )
+}
+
+/// Whether `o` holds a reference to one of `replaced` in a position that does not draw it,
+/// queueing every reference it finds for the walk. `entry` marks a resource entry (a value of
+/// an /XObject or /Properties dictionary, which names a stream as it names a form), `resources`
+/// whether this object's own values are such entries. Nesting past [`MAX_STALE_DEPTH`] counts
+/// as a reference that could not be shown clean.
+fn stale_reference(
+    o: &Object,
+    replaced: &HashSet<ObjRef>,
+    drawn: &HashSet<ObjRef>,
+    entry: bool,
+    resources: bool,
+    depth: usize,
+    queue: &mut Vec<ObjRef>,
+) -> bool {
+    if depth > MAX_STALE_DEPTH {
+        return true;
+    }
+    match o {
+        Object::Ref(r) => {
+            if replaced.contains(r) && !entry && !drawn.contains(r) {
+                return true;
+            }
+            queue.push(*r);
+            false
+        }
+        Object::Array(a) => a.iter().any(|x| stale_reference(x, replaced, drawn, entry, resources, depth + 1, queue)),
+        Object::Dict(d) => d
+            .iter()
+            .any(|(k, v)| stale_reference(v, replaced, drawn, resources, matches!(k.as_slice(), b"XObject" | b"Properties"), depth + 1, queue)),
+        Object::Stream(s) => s
+            .dict
+            .iter()
+            .any(|(k, v)| stale_reference(v, replaced, drawn, resources, matches!(k.as_slice(), b"XObject" | b"Properties"), depth + 1, queue)),
+        _ => false,
+    }
+}
+
+/// How deep an object's nesting is followed while looking for a stale reference; deeper is
+/// refused rather than walked.
+const MAX_STALE_DEPTH: usize = 256;
 
 /// How deep this pass follows form XObjects. A form past it is removed rather than walked, which
 /// is the fail-safe choice for a redaction -- marked content inside a form we cannot read would
@@ -46,6 +146,14 @@ pub(crate) const MAX_DEPTH: usize = 50;
 // A form a reader still shows must be walkable here, or a redaction removes content that is
 // visible; the build says so rather than a test, so the two limits cannot drift apart.
 const _: () = assert!(MAX_DEPTH >= pdfcraft_edit::text::MAX_FORM_DEPTH);
+
+/// The clip box before any clipping path: unbounded, so an unclipped shading reaches a mark
+/// wherever it lies. The box only meets `intersect` and `overlaps`, which take infinities.
+const UNCLIPPED: [f64; 4] = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+
+fn intersect(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -96,6 +204,19 @@ struct Gs {
     /// names up in this scope's resources (ISO 32000-2 §9.6.4), so a shown glyph may paint with
     /// any of this scope's patterns.
     type3_inherits: bool,
+    /// A box around the current clip, in device space: the intersection of the boxes of the
+    /// clipping paths in force (and form bounding boxes). Clips this pass does not track (text
+    /// clipping modes) only make it wider, so a hit test on it is conservative.
+    clip: [f64; 4],
+    /// The stroke parameters that widen a painted path beyond its construction points.
+    line_width: f64,
+    miter_limit: f64,
+    line_join: i64,
+    /// `J` / ExtGState `/LC`: a projecting square cap (2) reaches past the endpoint's corner.
+    line_cap: i64,
+    /// A Type 3 font's glyph box in text space per unit of font size: its `/FontBBox` through its
+    /// whole `/FontMatrix`, translation included, which the metrics' box leaves out.
+    glyph_box: Option<[f64; 4]>,
 }
 
 /// What processing a scope produced.
@@ -123,8 +244,8 @@ pub(crate) struct Output {
     /// through a font set by `Tf` or an ExtGState: which of the page's patterns it paints with is
     /// not tracked, so the page keeps them all.
     pub keeps_all_patterns: bool,
-    /// Original property values retired by this scope or a nested form. Other resource holders
-    /// may still name them; unlink only entries no surviving content uses.
+    /// Original property and shading values retired by this scope or a nested form. Other
+    /// resource holders may still name them; unlink only entries no surviving content uses.
     pub retired_properties: Vec<Object>,
     /// Glyphs / inline images still overlapping a region (verify mode).
     pub residue: usize,
@@ -168,7 +289,9 @@ pub(crate) struct Scope<'a> {
     pub removed: Option<Vec<Removed>>,
     /// How many text operators have been shown, for [`Removed::op`].
     shown: usize,
-    fonts: HashMap<Vec<u8>, Rc<Metrics>>,
+    /// Per font resource name: its metrics, and whether it writes vertically (reading a CMap
+    /// program for that once, not at every `Tf`).
+    fonts: HashMap<Vec<u8>, (Rc<Metrics>, bool)>,
     used_names: Vec<Vec<u8>>,
     depth: usize,
     /// Form entries and decoded bytes left for this page, its content streams already charged:
@@ -251,16 +374,60 @@ fn res_dict(doc: &Document, res: &Dict, key: &[u8]) -> Dict {
 
 /// Does this font write vertically? Only a Type0 (composite) font can: its `/Encoding` is a
 /// predefined CMap name ending in `-V` (Identity-V and the like), or an embedded CMap stream
-/// whose `/WMode` is 1 (ISO 32000-2 §9.7.5).
+/// that is vertical (ISO 32000-2 §9.7.5).
 fn is_vertical(doc: &Document, font: &Dict) -> bool {
     if font.name(b"Subtype") != Some(b"Type0".as_slice()) {
         return false;
     }
     match font.get(b"Encoding").map(|e| doc.resolve(e)).as_deref() {
         Some(Object::Name(n)) => n.ends_with(b"-V"),
-        Some(Object::Stream(s)) => s.dict.int(b"WMode") == Some(1),
+        Some(Object::Stream(s)) => cmap_vertical(doc, s, 0),
         _ => false,
     }
+}
+
+/// Where a Type 3 font's glyphs can paint, in text space per unit of font size: its `/FontBBox`
+/// through its whole `/FontMatrix`. The renderer applies the whole matrix, translation and skew
+/// included, so a box from its scale alone can lie beside the glyph a mark covers.
+fn type3_glyph_box(doc: &Document, font: &Dict) -> Option<[f64; 4]> {
+    if font.name(b"Subtype") != Some(b"Type3".as_slice()) {
+        return None;
+    }
+    let numbers = |key: &[u8]| -> Vec<f64> {
+        font.get(key)
+            .map(|v| doc.resolve(v))
+            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| doc.resolve(x).as_f64()).collect()))
+            .unwrap_or_default()
+    };
+    let (matrix, bbox) = (numbers(b"FontMatrix"), numbers(b"FontBBox"));
+    let (&[a, b, c, d, e, f], &[x0, y0, x1, y1]) = (matrix.as_slice(), bbox.as_slice()) else { return None };
+    Some(Matrix([a, b, c, d, e, f]).bbox([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]))
+}
+
+/// Largest embedded CMap program read for its writing mode; a larger one counts as vertical.
+const MAX_CMAP_PROGRAM: usize = 4 << 20;
+
+/// Whether an embedded CMap writes vertically: its dictionary's `/WMode`, its program's
+/// `/WMode … def`, or a vertical CMap it uses (`/UseCMap`, or `usecmap` in the program). The
+/// renderer reads the program, not only the dictionary. Anything that can't be read fully counts
+/// as vertical, so redaction refuses rather than place the text horizontally.
+fn cmap_vertical(doc: &Document, s: &Stream, depth: usize) -> bool {
+    // (an indirect /WMode is followed: read as absent it would place vertical text horizontally)
+    if s.dict.get(b"WMode").is_some_and(|w| doc.resolve(w).as_int().is_some_and(|w| w != 0)) {
+        return true;
+    }
+    match s.dict.get(b"UseCMap").map(|u| doc.resolve(u)).as_deref() {
+        Some(Object::Name(n)) if n.ends_with(b"-V") => return true,
+        Some(Object::Stream(parent)) if depth >= 8 || cmap_vertical(doc, parent, depth + 1) => return true,
+        _ => {}
+    }
+    let Ok(data) = s.decoded_within(MAX_CMAP_PROGRAM) else { return true };
+    let mut ops = pdfcraft_content::ops(&data);
+    let vertical = ops.by_ref().any(|op| {
+        (op.is("def") && op.name(0) == Some(b"WMode".as_slice()) && op.num(1).is_none_or(|w| w != 0.0))
+            || (op.is("usecmap") && op.name(0).is_some_and(|n| n.ends_with(b"-V")))
+    });
+    vertical || ops.skipped() > 0
 }
 
 fn fresh_name(scope: &mut Scope<'_>, xobjects: &Dict) -> Vec<u8> {
@@ -317,6 +484,12 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
         fill_pattern: None,
         stroke_pattern: None,
         type3_inherits: false,
+        clip: UNCLIPPED,
+        line_width: 1.0,
+        miter_limit: 10.0,
+        line_join: 0,
+        line_cap: 0,
+        glyph_box: None,
     };
     process_from(doc, scope, streams, resources, gs)
 }
@@ -464,7 +637,7 @@ impl Walk {
             self.clip = false;
         }
         let kept = match o {
-            b"q" | b"Q" | b"cm" | b"Tf" | b"gs" => {
+            b"q" | b"Q" | b"cm" | b"Tf" | b"gs" | b"w" | b"M" | b"j" | b"J" => {
                 self.graphics_state(doc, scope, &op);
                 Some(op)
             }
@@ -474,7 +647,7 @@ impl Walk {
             }
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show_text(scope, op, piece),
             b"BI" => Self::inline_image(&self.gs, scope, &mut self.out, op, piece),
-            b"sh" if scope.mode == Mode::Apply => Self::shading(&self.gs, scope, op, piece),
+            b"sh" => Self::shading(&self.gs, scope, &mut self.out, op, piece),
             b"Do" => self.draw_xobject(doc, scope, resources, op, piece),
             // `/Name scn` selects a pattern as the fill colour; numbers select a plain colour
             // and clear it. `cs` with a space other than /Pattern clears it too.
@@ -533,10 +706,30 @@ impl Walk {
         self.path.push(op);
     }
 
+    /// The box a stroke of the current path can paint, grown from its construction box `b` by
+    /// what the pen adds: half the line width (a width of 0 is one device pixel, taken as one
+    /// unit) scaled by the CTM's largest stretch, and never less than half a unit of page space
+    /// (a renderer paints a hairline, or a line a CTM shrinks, about a device pixel wide); times
+    /// the miter limit when the path has joins and they are mitred (a rectangle has four), or
+    /// √2 for a projecting square cap (its outer corner). Caps and joins never reach further, so
+    /// a hit test on it is conservative, and a horizontal or vertical line no longer has a
+    /// zero-area box.
+    fn stroke_box(&self, b: [f64; 4]) -> [f64; 4] {
+        let m = self.gs.ctm.0;
+        let scale = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]).sqrt();
+        let joins = self.path.iter().filter(|op| matches!(op.op.as_slice(), b"l" | b"c" | b"v" | b"y" | b"h" | b"re")).count() >= 2
+            || self.path.iter().any(|op| op.op.as_slice() == b"re");
+        let miter = if joins && self.gs.line_join == 0 { self.gs.miter_limit.max(1.0) } else { 1.0 };
+        let reach = if self.gs.line_cap == 2 { miter.max(std::f64::consts::SQRT_2) } else { miter };
+        let pad = (self.gs.line_width.max(1.0) / 2.0 * scale).max(0.5) * reach;
+        [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+    }
+
     /// A painting operator ends the path; one under a region is removed (or kept as a clip).
     fn paint_path(&mut self, scope: &mut Scope<'_>, op: Op, piece: &mut Piece) {
+        let strokes = matches!(op.op.as_slice(), b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
+        let bbox = self.path_box.take().map(|b| if strokes { self.stroke_box(b) } else { b });
         let body = std::mem::take(&mut self.path);
-        let bbox = self.path_box.take();
         let clips = std::mem::replace(&mut self.clip, false);
         let hit = scope.mode == Mode::Apply && op.op.as_slice() != b"n" && bbox.is_some_and(|b| scope.hits(b));
         if !hit {
@@ -546,6 +739,10 @@ impl Walk {
             let strokes = matches!(o, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
             let fills = matches!(o, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*");
             uses_patterns(&mut self.out, &self.gs, fills, strokes);
+            // The clip narrows only when the clipping path is written: a dropped one clips nothing.
+            if clips && let Some(b) = bbox {
+                self.gs.clip = intersect(self.gs.clip, b);
+            }
             piece.ops.extend(body);
             piece.ops.push(op);
             return;
@@ -555,6 +752,7 @@ impl Walk {
         scope.report.paths_removed += 1;
         if scope.covered(b) && clips {
             // Keep the clipping, drop the painting.
+            self.gs.clip = intersect(self.gs.clip, b);
             piece.ops.extend(body);
             piece.ops.push(Op::new("n", vec![]));
         }
@@ -576,28 +774,45 @@ impl Walk {
                 }
             }
             b"Tf" => self.select_font(doc, scope, op),
+            b"w" => self.gs.line_width = op.num(0).unwrap_or(self.gs.line_width),
+            b"M" => self.gs.miter_limit = op.num(0).unwrap_or(self.gs.miter_limit),
+            b"j" => self.gs.line_join = op.num(0).map_or(self.gs.line_join, |j| j as i64),
+            b"J" => self.gs.line_cap = op.num(0).map_or(self.gs.line_cap, |j| j as i64),
             _ => {
-                if let Some((font, vertical, size)) = op.name(0).and_then(|n| extgstate_font(doc, scope, &self.ext_gstates, n, &self.fallback)) {
-                    (self.gs.font, self.gs.vertical, self.gs.size) = (font, vertical, size);
+                if let Some((font, vertical, size, glyph_box)) =
+                    op.name(0).and_then(|n| extgstate_font(doc, scope, &self.ext_gstates, n, &self.fallback))
+                {
+                    (self.gs.font, self.gs.vertical, self.gs.size, self.gs.glyph_box) = (font, vertical, size, glyph_box);
                     // As for `Tf`: a Type 3 font without /Resources paints through this scope's.
                     self.gs.type3_inherits = op.name(0).is_some_and(|n| extgstate_type3_inherits(doc, &self.ext_gstates, n));
+                }
+                if let Some(state) = op.name(0).and_then(|n| self.ext_gstates.get(n)).and_then(|s| doc.resolve(s).as_dict().cloned()) {
+                    let num = |key: &[u8]| state.get(key).and_then(|v| doc.resolve(v).as_f64());
+                    self.gs.line_width = num(b"LW").unwrap_or(self.gs.line_width);
+                    self.gs.miter_limit = num(b"ML").unwrap_or(self.gs.miter_limit);
+                    self.gs.line_join = num(b"LJ").map_or(self.gs.line_join, |j| j as i64);
+                    self.gs.line_cap = num(b"LC").map_or(self.gs.line_cap, |j| j as i64);
                 }
             }
         }
     }
 
     fn select_font(&mut self, doc: &Document, scope: &mut Scope<'_>, op: &Op) {
-        self.gs.size = op.num(1).unwrap_or(self.gs.size);
-        let Some(name) = op.name(0) else { return };
+        // `/F1 12 Tf` takes its last two operands, as the renderer does: a surplus before them
+        // is ignored, not read in their place.
+        self.gs.size = op.nums::<1>().map_or(self.gs.size, |[size]| size);
+        let Some(name) = op.operands.len().checked_sub(2).and_then(|i| op.name(i)) else { return };
         let font_dict = self.fonts_res.get(name).and_then(|f| doc.resolve(f).as_dict().cloned());
-        self.gs.vertical = font_dict.as_ref().is_some_and(|d| is_vertical(doc, d));
         self.gs.type3_inherits = font_dict.as_ref().is_some_and(|d| type3_without_resources(doc, d));
-        self.gs.font = match scope.fonts.get(name) {
+        self.gs.glyph_box = font_dict.as_ref().and_then(|d| type3_glyph_box(doc, d));
+        (self.gs.font, self.gs.vertical) = match scope.fonts.get(name) {
             Some(f) => f.clone(),
             None => {
+                let font_dict = self.fonts_res.get(name).and_then(|f| doc.resolve(f).as_dict().cloned());
                 let m = font_dict.as_ref().map_or_else(|| self.fallback.clone(), |d| Rc::new(Metrics::from_dict(doc, d)));
-                scope.fonts.insert(name.to_vec(), m.clone());
-                m
+                let f = (m, font_dict.as_ref().is_some_and(|d| is_vertical(doc, d)));
+                scope.fonts.insert(name.to_vec(), f.clone());
+                f
             }
         };
     }
@@ -605,17 +820,20 @@ impl Walk {
     /// Text state and text-positioning operators.
     fn text_state(&mut self, op: &Op) {
         let gs = &mut self.gs;
+        // The operand immediately before the operator, as the renderer reads it: surplus operands
+        // before it must not move where glyphs are placed (`1 50 Ts` raises text by 50, not 1).
+        let last = op.nums::<1>().map(|[v]| v);
         match op.op.as_slice() {
             b"BT" => {
                 self.tm = Matrix::IDENTITY;
                 self.tlm = Matrix::IDENTITY;
             }
-            b"Tc" => gs.char_spacing = op.num(0).unwrap_or(0.0),
-            b"Tw" => gs.word_spacing = op.num(0).unwrap_or(0.0),
-            b"Tz" => gs.scale = op.num(0).unwrap_or(100.0) / 100.0,
-            b"TL" => gs.leading = op.num(0).unwrap_or(0.0),
-            b"Ts" => gs.rise = op.num(0).unwrap_or(0.0),
-            b"Tr" => gs.render_mode = op.num(0).unwrap_or(0.0) as i64,
+            b"Tc" => gs.char_spacing = last.unwrap_or(0.0),
+            b"Tw" => gs.word_spacing = last.unwrap_or(0.0),
+            b"Tz" => gs.scale = last.unwrap_or(100.0) / 100.0,
+            b"TL" => gs.leading = last.unwrap_or(0.0),
+            b"Ts" => gs.rise = last.unwrap_or(0.0),
+            b"Tr" => gs.render_mode = last.unwrap_or(0.0) as i64,
             b"Td" | b"TD" => {
                 if let Some([x, y]) = op.nums::<2>() {
                     if op.is("TD") {
@@ -652,8 +870,10 @@ impl Walk {
         }
         let o = op.op.as_slice();
         if o == b"\"" {
-            self.gs.word_spacing = op.num(0).unwrap_or(self.gs.word_spacing);
-            self.gs.char_spacing = op.num(1).unwrap_or(self.gs.char_spacing);
+            // `aw ac string "`: the two numbers before the string, whatever surplus precedes them.
+            let at = |back: usize| op.operands.len().checked_sub(back).and_then(|i| op.num(i));
+            self.gs.word_spacing = at(3).unwrap_or(self.gs.word_spacing);
+            self.gs.char_spacing = at(2).unwrap_or(self.gs.char_spacing);
         }
         if matches!(o, b"'" | b"\"") {
             self.tlm = Matrix::translate(0.0, -self.gs.leading).then(&self.tlm);
@@ -667,13 +887,12 @@ impl Walk {
             _ => op.operands.last().cloned().into_iter().collect(),
         };
         // Vertical-writing text is laid out horizontally by `show`, so its glyphs are
-        // never matched against a region. Rather than ship a document whose vertical
-        // text was silently left under a mark, record it so apply can fail closed.
+        // never matched against a region, nor told to lie off the page. Rather than ship a
+        // document whose vertical text was silently left under a mark (or off the page while
+        // sanitizing hidden text), record it so apply and sanitizing can fail closed.
         // (Full vertical-text removal is a future enhancement.)
         if self.gs.vertical
-            && scope.mode == Mode::Apply
-            && scope.hidden_text.is_none()
-            && !scope.rects.is_empty()
+            && (scope.hidden_text.is_some() || (scope.mode == Mode::Apply && !scope.rects.is_empty()))
             && items.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty()))
         {
             self.out.vertical = true;
@@ -717,14 +936,19 @@ impl Walk {
         None
     }
 
-    /// A shading fills the current clip: the regions are clipped out.
-    fn shading(gs: &Gs, scope: &Scope<'_>, op: Op, piece: &mut Piece) -> Option<Op> {
-        let Some(c) = clip_out(scope.rects, &gs.ctm, [-1e6, -1e6, 1e6, 1e6]) else { return Some(op) };
+    /// A shading fills the current clip: one whose clip can reach a region is removed (or
+    /// counted, when verifying). Clipping the regions out of it would keep the shading's data,
+    /// and what it drew under the mark, in the file.
+    fn shading(gs: &Gs, scope: &mut Scope<'_>, out: &mut Output, op: Op, piece: &mut Piece) -> Option<Op> {
+        if !scope.hits(gs.clip) {
+            return Some(op);
+        }
+        if scope.mode == Mode::Verify {
+            out.residue += 1;
+            return Some(op);
+        }
+        scope.report.shadings_removed += 1;
         piece.changed = true;
-        piece.ops.push(Op::new("q", vec![]));
-        piece.ops.extend(c);
-        piece.ops.push(op);
-        piece.ops.push(Op::new("Q", vec![]));
         None
     }
 
@@ -743,17 +967,34 @@ fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], process
     let originals: HashMap<usize, &Op> = original.iter().map(|op| (op.span.start, op)).collect();
     let unchanged: HashSet<usize> =
         processed.iter().flat_map(|(ops, _)| ops).filter(|op| originals.get(&op.span.start) == Some(op)).map(|op| op.span.start).collect();
-    let mut stack = Vec::new();
+    // Open spans, each with whether something inside it changed. A change marks only the
+    // innermost span; a span passes that on to its parent when it closes, so every operator costs
+    // the same however deeply spans nest.
+    let mut stack: Vec<(usize, bool)> = Vec::new();
     let mut affected = HashSet::new();
+    let close = |stack: &mut Vec<(usize, bool)>, affected: &mut HashSet<usize>| {
+        if let Some((start, true)) = stack.pop() {
+            affected.insert(start);
+            if let Some(parent) = stack.last_mut() {
+                parent.1 = true;
+            }
+        }
+    };
     for op in original {
         match op.op.as_slice() {
-            b"BDC" | b"BMC" => stack.push(op.span.start),
-            b"EMC" => {
-                stack.pop();
+            b"BDC" | b"BMC" => stack.push((op.span.start, false)),
+            b"EMC" => close(&mut stack, &mut affected),
+            _ if !unchanged.contains(&op.span.start) => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
             }
-            _ if !unchanged.contains(&op.span.start) => affected.extend(stack.iter().copied()),
             _ => {}
         }
+    }
+    // Spans the stream leaves open run to its end.
+    while !stack.is_empty() {
+        close(&mut stack, &mut affected);
     }
     let properties = res_dict(doc, resources, b"Properties");
     for (ops, changed) in processed {
@@ -813,7 +1054,12 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
                     let w0 = f.width(code);
                     let spacing = gs.char_spacing + if f.is_space(code, len) { gs.word_spacing } else { 0.0 };
                     let trm = Matrix([size * gs.scale, 0.0, 0.0, size, 0.0, gs.rise]).then(tm).then(&gs.ctm);
-                    let b = trm.bbox([0.0, f.descent, w0, f.ascent]);
+                    let metrics = trm.bbox([0.0, f.descent, w0, f.ascent]);
+                    // A Type 3 glyph paints where its whole font matrix puts it: the box covers both.
+                    let b = gs.glyph_box.map_or(metrics, |g| {
+                        let p = trm.bbox(g);
+                        [metrics[0].min(p[0]), metrics[1].min(p[1]), metrics[2].max(p[2]), metrics[3].max(p[3])]
+                    });
                     let origin = trm.apply(0.0, 0.0);
                     let advance = w0 * size + spacing;
                     let mut rects = Vec::new();
@@ -824,8 +1070,10 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
                             matches!(gs.render_mode, 3 | 7) || !(overlaps(page, b, 0.0) || degenerate)
                         }
                         None => {
+                            // The metrics box is a second test: the union's overlap threshold is
+                            // wider than a narrow glyph's own.
                             rects = scope.glyph_rects(b, origin);
-                            !rects.is_empty()
+                            !rects.is_empty() || !scope.glyph_rects(metrics, origin).is_empty()
                         }
                     };
                     glyphs.push(Glyph { bytes: pos..pos + len, advance, hit, rects });
@@ -973,6 +1221,7 @@ fn xobject(
                     return None;
                 }
                 scope.report.forms_removed += 1;
+                scope.layer_blocks += 1;
                 out.replaced.push(name);
                 out.doomed.push(r);
                 return Some(None);
@@ -999,6 +1248,7 @@ fn xobject(
                 }
                 Err(_) if scope.mode == Mode::Apply => {
                     scope.report.forms_removed += 1;
+                    scope.layer_blocks += 1;
                     out.replaced.push(name);
                     out.doomed.push(r);
                     return Some(None);
@@ -1016,7 +1266,8 @@ fn xobject(
             let res = own.clone().unwrap_or_else(|| resources.clone());
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
-            let inner = process_from(doc, scope, std::slice::from_ref(&data), &res, Gs { ctm: fctm, ..gs.clone() });
+            let clip = bbox.map_or(gs.clip, |bb| intersect(gs.clip, fctm.bbox(bb)));
+            let inner = process_from(doc, scope, std::slice::from_ref(&data), &res, Gs { ctm: fctm, clip, ..gs.clone() });
             scope.depth -= 1;
             scope.fonts = saved_fonts;
             out.residue += inner.residue;

@@ -546,6 +546,7 @@ fn the_calendar_picks_today_in_the_fields_format_from_any_month() {
         }
         h.get_by_label(shown);
         if let Ok(dir) = std::env::var("PDFCRAFT_SHOTS") {
+            let _gpu = crate::gpu();
             h.render().unwrap().save(format!("{dir}/calendar-today-{name}.png")).unwrap();
         }
         h.get_by_label("Today").click();

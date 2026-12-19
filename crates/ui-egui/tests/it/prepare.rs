@@ -1388,6 +1388,51 @@ fn deleting_two_radio_buttons_of_a_group_at_once() {
     assert!(!names(&h).iter().any(|n| n == "shirt"));
 }
 
+/// Delete takes the selected radio widget on its own: its group and its chosen button stay, undo
+/// brings the widget back, and redo takes it away again.
+#[test]
+fn deleting_one_radio_widget_keeps_group_and_selection_through_undo_redo() {
+    let mut h = radio_group_harness();
+    let middle = {
+        let state = h.state();
+        let doc = state.session.get(state.views[0].id).unwrap();
+        let field = doc.form.iter().find(|f| f.name == "shirt").unwrap();
+        pdfcraft_ui_egui::forms_ui::field_screen_rect(&state.views[0], &doc.info, field, 1).expect("visible").center()
+    };
+    h.hover_at(middle);
+    h.run_steps(1);
+    h.drag_at(middle);
+    h.run_steps(1);
+    h.drop_at(middle);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].prepare.selected, Some(("shirt".into(), 1)));
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(buttons(&h), (vec!["S".into(), "L".into()], vec!["L".into()]));
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().can_undo(), Some("Delete field"));
+    h.state_mut().execute("edit.undo");
+    h.run_steps(2);
+    assert_eq!(buttons(&h).0, ["S", "M", "L"]);
+    h.state_mut().execute("edit.redo");
+    h.run_steps(2);
+    assert_eq!(buttons(&h), (vec!["S".into(), "L".into()], vec!["L".into()]));
+}
+
+/// Deleting several selected widgets of a group at once leaves the remaining button in the group,
+/// with the group's choice cleared.
+#[test]
+fn deleting_multiple_radio_widgets_keeps_remaining_indexed_widget() {
+    let mut h = radio_group_harness();
+    {
+        let prepare = &mut h.state_mut().views[0].prepare;
+        prepare.selected = Some(("shirt".into(), 0));
+        prepare.also = vec![("shirt".into(), 2)];
+    }
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(buttons(&h), (vec!["M".into()], Vec::new()));
+}
+
 /// Two calculated fields that share a name (a malformed form) each show their own formula: the
 /// first dup sums src, the second x.
 #[test]

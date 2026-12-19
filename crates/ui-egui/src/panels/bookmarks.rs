@@ -193,9 +193,22 @@ pub(super) fn outline_item(
         if !item.children.is_empty() {
             let tri = Rect::from_min_size(pos2(x0, rect.top() + 6.0), vec2(16.0, 16.0));
             icons::paint(ui, tri, if open { "chevron-down" } else { "chevron-right" }, 14.0, t.text_muted);
-            if !cx.searching && ui.interact(tri, id.with("tri"), Sense::click()).clicked() {
-                open = !open;
-                ui.data_mut(|d| d.insert_temp(id, open));
+            if !cx.searching {
+                // Named for the bookmark it opens: one unnamed triangle per row told a screen
+                // reader nothing. The row itself is the button named after the bookmark.
+                let toggle = ui.interact(tri, id.with("tri"), Sense::click());
+                toggle.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        true,
+                        open,
+                        format!("{} {}", if open { tl!("Collapse") } else { tl!("Expand") }, item.title),
+                    )
+                });
+                if toggle.clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(id, open));
+                }
             }
         }
         ui.painter().galley(pos2(x0 + 20.0, rect.top() + 6.0), galley, t.text);

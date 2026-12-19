@@ -159,6 +159,44 @@ fn view_history_select_all_and_find_options() {
     assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 5);
 }
 
+/// Editing a page during a search drops that page's matches: they describe text that is gone.
+/// The page is searched again when its new text is read.
+#[test]
+fn editing_a_page_during_a_search_rescans_it() {
+    let mut h = harness();
+    h.state_mut().active = Some(0);
+    h.run_steps(2);
+    h.state_mut().views[0].open_find();
+    h.state_mut().views[0].find.as_mut().unwrap().query = "page".into();
+    h.state_mut().views[0].rerun_find();
+    // Find runs in the background: wait by a deadline, not a frame count.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && h.state().views[0].find.as_ref().unwrap().matches.len() < 15 {
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 15);
+    // A comment on page 2 changes that page while the search holds its matches.
+    let note = pdfcraft_engine::Shape::Note { at: [50.0, 50.0], icon: pdfcraft_engine::NoteIcon::Note };
+    let style = pdfcraft_engine::Style::default_for(&note);
+    let added = pdfcraft_engine::NewAnnotation { page: 2, shape: note, style, contents: "Note".into(), author: "Ada".into() };
+    h.state_mut().apply_edit(pdfcraft_engine::Edit::AddAnnotation(added));
+    {
+        let f = h.state().views[0].find.as_ref().unwrap();
+        assert!(f.matches.iter().all(|(p, _)| *p != 2), "the changed page's matches are gone");
+        assert!(!f.scanned.contains(&2), "and the page is searched again");
+        assert_eq!(f.matches.len(), 12);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && !h.state().views[0].find.as_ref().unwrap().scanned.contains(&2) {
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let f = h.state().views[0].find.as_ref().unwrap();
+    assert!(f.scanned.contains(&2), "its new text is read and searched");
+    assert_eq!(f.matches.iter().filter(|(p, _)| *p == 2).count(), 3, "its matches are back");
+}
+
 #[test]
 fn find_shortcuts_advance_and_retreat_matches() {
     let mut h = harness();
@@ -991,7 +1029,7 @@ fn tab_and_window_show_the_document_title_when_asked() {
     use pdfcraft_engine::Edit;
     let mut h = harness();
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "b.pdf — PdfCraft");
+    assert_eq!(h.state().window_title, "b.pdf — PDF Forge");
     {
         let s = h.state_mut();
         let id = s.views[s.active.unwrap()].id;
@@ -1002,8 +1040,8 @@ fn tab_and_window_show_the_document_title_when_asked() {
     }
     h.run_steps(2);
     // The edits are unsaved, so the title says so (#3640).
-    assert_eq!(h.state().window_title, "Quarterly report • — PdfCraft");
-    h.get_by_label_contains("Quarterly report");
+    assert_eq!(h.state().window_title, "Quarterly report • — PDF Forge");
+    h.query_all_by_label_contains("Quarterly report").next().expect("the titled tab");
 }
 
 #[test]
@@ -1011,14 +1049,14 @@ fn the_window_title_marks_unsaved_changes_until_saved() {
     use pdfcraft_engine::Edit;
     let mut h = harness();
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "b.pdf — PdfCraft");
+    assert_eq!(h.state().window_title, "b.pdf — PDF Forge");
     {
         let s = h.state_mut();
         let id = s.views[s.active.unwrap()].id;
         s.session.apply(id, Edit::SetInfo { key: "Subject".into(), value: "Budget".into() }).unwrap();
     }
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "b.pdf • — PdfCraft", "unsaved changes (#3640)");
+    assert_eq!(h.state().window_title, "b.pdf • — PDF Forge", "unsaved changes (#3640)");
     // Removed on drop, so a failing assert below doesn't leave it behind.
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
@@ -1034,7 +1072,7 @@ fn the_window_title_marks_unsaved_changes_until_saved() {
     h.run_steps(2);
     let s = h.state();
     assert!(!s.session.get(s.views[s.active.unwrap()].id).unwrap().dirty);
-    assert_eq!(s.window_title, "b.pdf — PdfCraft", "saved");
+    assert_eq!(s.window_title, "b.pdf — PDF Forge", "saved");
 }
 
 /// #3640: text typed but not yet applied is unsaved work too, as closing the tab says, so the
@@ -1044,7 +1082,7 @@ fn the_window_title_marks_a_draft_that_is_not_applied_yet() {
     use pdfcraft_ui_egui::fill_sign::TypeBox;
     let mut h = harness();
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "b.pdf — PdfCraft");
+    assert_eq!(h.state().window_title, "b.pdf — PDF Forge");
     let i = h.state().active.unwrap();
     h.state_mut().views[i].fill_text = Some(TypeBox {
         page: 0,
@@ -1058,8 +1096,8 @@ fn the_window_title_marks_a_draft_that_is_not_applied_yet() {
     h.run_steps(2);
     let s = h.state();
     assert!(!s.session.get(s.views[i].id).unwrap().dirty, "nothing applied to the document yet");
-    assert_eq!(s.window_title, "b.pdf • — PdfCraft");
-    assert_eq!(s.page_title, "b.pdf • — PdfCraft");
+    assert_eq!(s.window_title, "b.pdf • — PDF Forge");
+    assert_eq!(s.page_title, "b.pdf • — PDF Forge");
 }
 
 /// #3640: a document that arrives while the window or browser tab is hidden, when eframe runs
@@ -1083,8 +1121,8 @@ fn a_document_opened_while_hidden_names_the_titles() {
     }
     let s = h.state();
     assert_eq!(s.views.len(), before + 1, "the document opened in logic");
-    assert_eq!(s.page_title, "arrived.pdf — PdfCraft");
-    assert_eq!(s.window_title, "arrived.pdf — PdfCraft");
+    assert_eq!(s.page_title, "arrived.pdf — PDF Forge");
+    assert_eq!(s.window_title, "arrived.pdf — PDF Forge");
 }
 
 /// #3640: a document that asks to show its own title shows it in the window, but the web page's
@@ -1102,8 +1140,8 @@ fn the_web_page_title_names_the_file_when_the_document_shows_its_title() {
         s.session.apply(id, Edit::SetInitialView(Box::new(v))).unwrap();
     }
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "Budget 2026 • — PdfCraft");
-    assert_eq!(h.state().page_title, "b.pdf • — PdfCraft");
+    assert_eq!(h.state().window_title, "Budget 2026 • — PDF Forge");
+    assert_eq!(h.state().page_title, "b.pdf • — PDF Forge");
 }
 
 #[test]
@@ -1121,7 +1159,7 @@ fn a_placeholder_title_leaves_the_file_name_on_the_tab_and_window() {
         s.session.apply(id, Edit::SetInitialView(Box::new(v))).unwrap();
     }
     h.run_steps(2);
-    assert_eq!(h.state().window_title, "b.pdf • — PdfCraft");
+    assert_eq!(h.state().window_title, "b.pdf • — PDF Forge");
     assert!(h.query_by_label_contains("about:blank").is_none());
 }
 
@@ -2530,7 +2568,7 @@ fn the_accessible_window_has_the_window_title_as_its_name() {
     let mut h = harness();
     h.run_steps(2);
     let name = |h: &Harness<'static, PdfCraftApp>| h.root().accesskit_node().label().map(|l| l.to_string());
-    assert_eq!(name(&h).as_deref(), Some("b.pdf — PdfCraft"));
+    assert_eq!(name(&h).as_deref(), Some("b.pdf — PDF Forge"));
     {
         use pdfcraft_engine::Edit;
         let s = h.state_mut();
@@ -2542,6 +2580,6 @@ fn the_accessible_window_has_the_window_title_as_its_name() {
     }
     h.run_steps(2);
     // Unsaved, so it carries the window title's mark too (#3640).
-    assert_eq!(name(&h).as_deref(), Some("Quarterly report • — PdfCraft"));
+    assert_eq!(name(&h).as_deref(), Some("Quarterly report • — PDF Forge"));
     assert_eq!(name(&h), Some(h.state().window_title.clone()));
 }

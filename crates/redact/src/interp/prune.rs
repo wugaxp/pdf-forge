@@ -1,7 +1,32 @@
 use super::{
-    CosError, Dict, Document, HashMap, HashSet, MAX_DEPTH, Matrix, Metrics, ObjRef, Object, Op, Pieces, Rc, RedactError, Scope, is_vertical, num,
-    overlaps, page_streams, res_dict,
+    CosError, Dict, Document, HashMap, HashSet, MAX_DEPTH, Metrics, ObjRef, Object, Op, Pieces, Rc, RedactError, Scope, is_vertical, page_streams,
+    res_dict, type3_glyph_box,
 };
+
+fn property_used(op: &Op) -> Option<&[u8]> {
+    matches!(op.op.as_slice(), b"BDC" | b"DP").then(|| op.name(1)).flatten()
+}
+
+fn shading_used(op: &Op) -> Option<&[u8]> {
+    op.is("sh").then(|| op.last_name()).flatten()
+}
+
+/// The resource name an operator uses from one category, if any.
+type NameUsed = fn(&Op) -> Option<&[u8]>;
+
+/// The resource categories a rewrite retires the unused entries of (their values may hold what
+/// was redacted: a description, or a shading's samples), with the name an operator uses from each.
+const RETIRED: [(&[u8], NameUsed); 2] = [(b"Properties", property_used), (b"Shading", shading_used)];
+
+/// The entries of `res` whose value a rewrite retired, as (category, name).
+fn retired_names(doc: &Document, res: &Dict, retired: &[Object]) -> Vec<(&'static [u8], Vec<u8>)> {
+    RETIRED
+        .iter()
+        .flat_map(|(category, _)| {
+            res_dict(doc, res, category).iter().filter(|(_, v)| retired.contains(v)).map(|(n, _)| (*category, n.to_vec())).collect::<Vec<_>>()
+        })
+        .collect()
+}
 
 /// Drop every `replaced` resource name whose `Do` no longer appears in the rewritten `content`,
 /// so a full-rewrite save stops reaching the original image or form it named. A name that some
@@ -20,33 +45,59 @@ pub(crate) fn prune(xo: &mut Dict, replaced: &[Vec<u8>], content: &[Vec<u8>]) {
     }
 }
 
-/// Whether `content` draws the XObject `name` of the resource dictionary `xo`: directly, or
-/// through a form that has no /Resources of its own (such a form draws through its caller's).
-/// `None` when that cannot be told (a form that will not decode, or nesting past the limit).
-fn content_draws(doc: &Document, content: &[Vec<u8>], xo: &Dict, name: &[u8], depth: usize, seen: &mut HashSet<ObjRef>) -> Option<bool> {
-    let joined = Pieces::join(content);
-    let ops = joined.parse().ops;
-    for op in ops.iter().filter(|op| op.is("Do")) {
-        let Some(n) = op.last_name() else { continue };
-        if n == name {
-            return Some(true);
+/// What a content scope draws through one resource dictionary: every XObject name it draws,
+/// directly or through a form that has no /Resources of its own (such a form draws through its
+/// caller's). `partial` is true when some form in the graph could not be read (a form that will
+/// not decode, or nesting past [`MAX_DEPTH`]): a name absent from `names` may still be drawn
+/// then, so entries it could clear must stay.
+#[derive(Default)]
+struct Draws {
+    names: HashSet<Vec<u8>>,
+    partial: bool,
+}
+
+/// Everything `content` draws through `xo` ([`Draws`]): one walk of the form graph, however
+/// many names are asked about and however many contents draw through the same dictionary. Each
+/// such form is read once however many names could reach it.
+fn content_draws<C: AsRef<[u8]>>(doc: &Document, content: &[C], xo: &Dict) -> Draws {
+    let mut out = Draws::default();
+    let mut pending: Vec<(ObjRef, usize)> = Vec::new();
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    let scan = |ops: &[Op], depth: usize, out: &mut Draws, pending: &mut Vec<(ObjRef, usize)>, seen: &mut HashSet<ObjRef>| {
+        for op in ops.iter().filter(|op| op.is("Do")) {
+            let Some(n) = op.last_name() else { continue };
+            out.names.insert(n.to_vec());
+            if let Some(r) = xo.get(n).and_then(Object::as_ref)
+                && seen.insert(r)
+            {
+                pending.push((r, depth + 1));
+            }
         }
-        let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
+    };
+    // The contents' pieces are one stream: an operator may span two of them.
+    let joined = Pieces::join(content);
+    scan(&joined.parse().ops, 0, &mut out, &mut pending, &mut seen);
+    while let Some((r, depth)) = pending.pop() {
+        if seen.len() > 1_000_000 {
+            out.partial = true;
+            break;
+        }
         let obj = doc.get(r);
         let Object::Stream(s) = &*obj else { continue };
-        if s.dict.name(b"Subtype") != Some(b"Form") || s.dict.contains(b"Resources") || !seen.insert(r) {
+        if s.dict.name(b"Subtype") != Some(b"Form") || s.dict.contains(b"Resources") {
             continue;
         }
-        if depth >= MAX_DEPTH {
-            return None;
+        // Nesting past the limit is not read: whatever it draws is unknown, so fail closed.
+        if depth > MAX_DEPTH {
+            out.partial = true;
+            break;
         }
-        let Ok(data) = s.decoded() else { return None };
-        match content_draws(doc, std::slice::from_ref(&data), xo, name, depth + 1, seen) {
-            Some(false) => {}
-            other => return other,
+        match s.decoded_within(128 << 20) {
+            Ok(data) => scan(&pdfcraft_content::parse(&data).ops, depth, &mut out, &mut pending, &mut seen),
+            Err(_) => out.partial = true,
         }
     }
-    Some(false)
+    out
 }
 
 /// Unlink the XObjects a rewrite dropped or replaced (`doomed`) from every page-tree resource
@@ -100,9 +151,8 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
         };
         let mut xo = res_dict(doc, &res, b"XObject");
         let names: Vec<Vec<u8>> = xo.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
-        let properties = res_dict(doc, &res, b"Properties");
-        let property_names: Vec<Vec<u8>> = properties.iter().filter(|(_, v)| retired_properties.contains(v)).map(|(n, _)| n.to_vec()).collect();
-        if names.is_empty() && property_names.is_empty() {
+        let retired = retired_names(doc, &res, retired_properties);
+        if names.is_empty() && retired.is_empty() {
             continue;
         }
         let mut contents = Vec::with_capacity(users.len());
@@ -111,28 +161,31 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
             // A page whose content cannot be read may still draw the name: fail closed.
             contents.push(page_streams(doc, &page, index.get(user).copied().unwrap_or(0))?.1);
         }
+        // One walk of the pages' form graphs, however many names there are.
+        let mut draws = Draws::default();
+        if !names.is_empty() {
+            for content in &contents {
+                let d = content_draws(doc, content, &xo);
+                draws.names.extend(d.names);
+                draws.partial |= d.partial;
+            }
+        }
         let mut pruned = false;
         for n in names {
-            let mut drawn = Some(false);
-            for content in &contents {
-                drawn = content_draws(doc, content, &xo, &n, 0, &mut HashSet::new());
-                if drawn != Some(false) {
-                    break;
-                }
+            if draws.names.contains(&n) {
+                continue;
             }
-            match drawn {
-                Some(true) => {}
-                Some(false) => {
-                    xo.remove(&n);
-                    pruned = true;
-                }
-                None => return Err(RedactError::Residue(1)),
+            // A form that could not be read may still draw the name: fail closed.
+            if draws.partial {
+                return Err(RedactError::Residue(1));
             }
+            xo.remove(&n);
+            pruned = true;
         }
         if pruned {
             res.set(b"XObject".to_vec(), Object::Dict(xo));
         }
-        pruned |= prune_retired_properties(doc, &mut res, &property_names, &contents)?;
+        pruned |= prune_retired(doc, &mut res, &retired, &contents)?;
         if pruned {
             doc.update_dict(node, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
         }
@@ -144,35 +197,34 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
     Ok(())
 }
 
-/// Retire only properties removed from a rewritten scope, preserving names still used by any
-/// content sharing this holder. Different pages' streams must never be concatenated together.
-fn prune_retired_properties(doc: &Document, res: &mut Dict, names: &[Vec<u8>], contents: &[Vec<Vec<u8>>]) -> Result<bool, CosError> {
+/// Retire only the entries `names` (from [`retired_names`]) removed from a rewritten scope,
+/// preserving names still used by any content sharing this holder. Different pages' streams
+/// must never be concatenated together.
+fn prune_retired(doc: &Document, res: &mut Dict, names: &[(&[u8], Vec<u8>)], contents: &[Vec<Vec<u8>>]) -> Result<bool, CosError> {
     if names.is_empty() {
         return Ok(false);
     }
-    let mut used = HashSet::new();
+    let mut ops = Vec::new();
     for content in contents {
-        for op in resource_ops(doc, res, content)? {
-            if matches!(op.op.as_slice(), b"BDC" | b"DP")
-                && let Some(name) = op.name(1)
-            {
-                used.insert(name.to_vec());
+        ops.extend(resource_ops(doc, res, content)?);
+    }
+    let mut pruned = false;
+    for (category, used) in RETIRED {
+        let mut entries = res_dict(doc, res, category);
+        let mut changed = false;
+        for (_, name) in names.iter().filter(|(c, _)| *c == category) {
+            if !ops.iter().any(|op| used(op) == Some(name)) {
+                changed |= entries.remove(name).is_some();
             }
         }
-    }
-    let mut properties = res_dict(doc, res, b"Properties");
-    let mut pruned = false;
-    for name in names {
-        if !used.contains(name) {
-            pruned |= properties.remove(name).is_some();
+        if changed {
+            if entries.is_empty() {
+                res.remove(category);
+            } else {
+                res.set(category.to_vec(), Object::Dict(entries));
+            }
         }
-    }
-    if pruned {
-        if properties.is_empty() {
-            res.remove(b"Properties");
-        } else {
-            res.set(b"Properties".to_vec(), Object::Dict(properties));
-        }
+        pruned |= changed;
     }
     Ok(pruned)
 }
@@ -204,8 +256,7 @@ fn unlink_from_forms(doc: &mut Document, holders: &[ObjRef], doomed: &HashSet<Ob
                 continue;
             }
             let Some(mut res) = form.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) else { continue };
-            let names: Vec<Vec<u8>> =
-                res_dict(doc, &res, b"Properties").iter().filter(|(_, value)| retired.contains(value)).map(|(name, _)| name.to_vec()).collect();
+            let names = retired_names(doc, &res, retired);
             let mut xo = res_dict(doc, &res, b"XObject");
             let doomed_names: Vec<Vec<u8>> =
                 xo.iter().filter(|(_, v)| v.as_ref().is_some_and(|r| doomed.contains(&r))).map(|(n, _)| n.to_vec()).collect();
@@ -218,7 +269,7 @@ fn unlink_from_forms(doc: &mut Document, holders: &[ObjRef], doomed: &HashSet<Ob
             if pruned {
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
-            pruned |= prune_retired_properties(doc, &mut res, &names, &[vec![data]])?;
+            pruned |= prune_retired(doc, &mut res, &names, &[vec![data]])?;
             if pruned {
                 doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res.clone())))?;
             }
@@ -229,43 +280,29 @@ fn unlink_from_forms(doc: &mut Document, holders: &[ObjRef], doomed: &HashSet<Ob
 }
 
 fn prune_doomed_xobjects(doc: &Document, content: &[Vec<u8>], xo: &mut Dict, doomed_names: &[Vec<u8>]) -> Result<bool, CosError> {
+    if doomed_names.is_empty() {
+        return Ok(false);
+    }
+    let draws = content_draws(doc, content, xo);
     let mut pruned = false;
     for name in doomed_names {
-        match content_draws(doc, content, xo, name, 0, &mut HashSet::new()) {
-            Some(true) => {}
-            Some(false) => pruned |= xo.remove(name).is_some(),
-            None => return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared form resources".into() }),
+        if draws.names.contains(name) {
+            continue;
         }
+        // A form that could not be read may still draw the name: fail closed.
+        if draws.partial {
+            return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect shared form resources".into() });
+        }
+        pruned |= xo.remove(name).is_some();
     }
     Ok(pruned)
 }
 
-/// The clip that hides everything inside each region: one even-odd clip per region (a big
-/// rectangle with the region cut out), in the current user space. Returns `None` when the CTM
-/// can't be inverted (nothing is painted then anyway).
-pub(super) fn clip_out(rects: &[[f64; 4]], ctm: &Matrix, around: [f64; 4]) -> Option<Vec<Op>> {
-    let inv = ctm.invert()?;
-    let mut ops = Vec::new();
-    let big = [around[0] - 10.0, around[1] - 10.0, around[2] + 10.0, around[3] + 10.0];
-    for r in rects.iter().filter(|r| overlaps(**r, around, 0.0)) {
-        let outer = [(big[0], big[1]), (big[2], big[1]), (big[2], big[3]), (big[0], big[3])];
-        let inner = [(r[0], r[1]), (r[0], r[3]), (r[2], r[3]), (r[2], r[1])];
-        for poly in [outer, inner] {
-            for (k, (x, y)) in poly.iter().enumerate() {
-                let (u, v) = inv.apply(*x, *y);
-                ops.push(Op::new(if k == 0 { "m" } else { "l" }, vec![num(u), num(v)]));
-            }
-            ops.push(Op::new("h", vec![]));
-        }
-        ops.push(Op::new("W*", vec![]));
-        ops.push(Op::new("n", vec![]));
-    }
-    Some(ops)
-}
-
 pub(crate) fn resource_ops(doc: &Document, res: &Dict, content: &[Vec<u8>]) -> Result<Vec<Op>, CosError> {
     let parsed = Pieces::join(content).parse();
-    if parsed.skipped > 0 || parsed.ops.len() > 2_000_000 {
+    // An inline image the renderer reads no image for leaves where the operators resume a guess
+    // (as `apply` refuses on a marked page): a resource used after it could look unused.
+    if parsed.skipped > 0 || parsed.ambiguous_images > 0 || parsed.ops.len() > 2_000_000 {
         return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect property resources".into() });
     }
     let mut ops = parsed.ops;
@@ -282,7 +319,7 @@ pub(crate) fn resource_ops(doc: &Document, res: &Dict, content: &[Vec<u8>]) -> R
             && s.dict.get(b"Resources").is_none_or(|r| doc.resolve(r).as_dict().is_none())
         {
             let parsed = pdfcraft_content::parse(&s.decoded()?);
-            if seen.len() > 2_000_000 || ops.len().saturating_add(parsed.ops.len()) > 2_000_000 || parsed.skipped > 0 {
+            if seen.len() > 2_000_000 || ops.len().saturating_add(parsed.ops.len()) > 2_000_000 || parsed.skipped > 0 || parsed.ambiguous_images > 0 {
                 return Err(CosError::Syntax { offset: 0, detail: "redaction could not fully inspect inherited form resources".into() });
             }
             ops.extend(parsed.ops);
@@ -292,25 +329,32 @@ pub(crate) fn resource_ops(doc: &Document, res: &Dict, content: &[Vec<u8>]) -> R
     Ok(ops)
 }
 
+/// Drop the property and shading entries of `res` that the rewritten `content` (and the forms
+/// drawing through `res`) no longer uses, returning their values so other holders can be unlinked.
 pub(crate) fn prune_properties(doc: &Document, res: &mut Dict, content: &[Vec<u8>]) -> Result<Vec<Object>, CosError> {
-    let mut properties = res_dict(doc, res, b"Properties");
-    if properties.is_empty() {
+    if RETIRED.iter().all(|(category, _)| res_dict(doc, res, category).is_empty()) {
         return Ok(Vec::new());
     }
     let mut retired = Vec::new();
     let ops = resource_ops(doc, res, content)?;
-    let names: Vec<Vec<u8>> = properties.iter().map(|(n, _)| n.to_vec()).collect();
-    for name in names {
-        if !ops.iter().any(|op| matches!(op.op.as_slice(), b"BDC" | b"DP") && op.name(1) == Some(&name))
-            && let Some(value) = properties.remove(&name)
-        {
-            retired.push(value);
+    for (category, used) in RETIRED {
+        let mut entries = res_dict(doc, res, category);
+        if entries.is_empty() {
+            continue;
         }
-    }
-    if properties.is_empty() {
-        res.remove(b"Properties");
-    } else {
-        res.set(b"Properties".to_vec(), Object::Dict(properties));
+        let names: Vec<Vec<u8>> = entries.iter().map(|(n, _)| n.to_vec()).collect();
+        for name in names {
+            if !ops.iter().any(|op| used(op) == Some(&name))
+                && let Some(value) = entries.remove(&name)
+            {
+                retired.push(value);
+            }
+        }
+        if entries.is_empty() {
+            res.remove(category);
+        } else {
+            res.set(category.to_vec(), Object::Dict(entries));
+        }
     }
     Ok(retired)
 }
@@ -328,6 +372,9 @@ pub(super) fn prune_form_resources(doc: &Document, res: &mut Dict, content: &[Ve
     Ok(())
 }
 
+/// What an ExtGState's `/Font` sets: metrics, vertical writing, size and a Type 3 glyph box.
+pub(super) type ExtGStateFont = (Rc<Metrics>, bool, f64, Option<[f64; 4]>);
+
 /// The font, writing direction and size an ExtGState's `/Font [font size]` entry sets, as `Tf`
 /// would (ISO 32000-2 §8.4.5); `None` when `name` sets no font. The metrics are cached with the
 /// fonts `Tf` names, under a key no resource name can take (a name cannot hold a null byte).
@@ -337,23 +384,25 @@ pub(super) fn extgstate_font(
     ext_gstates: &Dict,
     name: &[u8],
     fallback: &Rc<Metrics>,
-) -> Option<(Rc<Metrics>, bool, f64)> {
+) -> Option<ExtGStateFont> {
     let state = doc.resolve(ext_gstates.get(name)?).as_dict().cloned()?;
     let entry = doc.resolve(state.get(b"Font")?).as_array().cloned()?;
     let [font, size] = entry.as_slice() else { return None };
     let size = doc.resolve(size).as_f64()?;
     let font_dict = doc.resolve(font).as_dict().cloned();
-    let vertical = font_dict.as_ref().is_some_and(|d| is_vertical(doc, d));
+    let glyph_box = font_dict.as_ref().and_then(|d| type3_glyph_box(doc, d));
     let key = [b"\0".as_slice(), name].concat();
-    let metrics = match scope.fonts.get(&key) {
-        Some(m) => m.clone(),
+    let (metrics, vertical) = match scope.fonts.get(&key) {
+        Some(f) => f.clone(),
         None => {
+            let font_dict = doc.resolve(font).as_dict().cloned();
             let m = font_dict.as_ref().map(|d| Rc::new(Metrics::from_dict(doc, d))).unwrap_or_else(|| fallback.clone());
-            scope.fonts.insert(key, m.clone());
-            m
+            let f = (m, font_dict.as_ref().is_some_and(|d| is_vertical(doc, d)));
+            scope.fonts.insert(key, f.clone());
+            f
         }
     };
-    Some((metrics, vertical, size))
+    Some((metrics, vertical, size, glyph_box))
 }
 
 /// Drop every `/Pattern` entry this scope saw selected but no surviving painting operator drew

@@ -48,12 +48,12 @@ use bars::in_size_hint_zone;
 use bars::{Notice, notices, page_size_hint, quick_bar};
 pub use cache::RasterMemory;
 pub(crate) use cache::{BASE_SIDE, TILE_THRESHOLD, texture_image, thumbnail_rows};
+use cache::{CacheBytes, OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
 #[cfg(test)]
 use cache::{
     GRAYSCALE_TAG, GRID_TAG, MAX_CACHED_TEXT_PAGES, MAX_THUMB_DEMAND, PAGE_BYTES, THUMB_BYTES, THUMB_H, THUMB_TAG, THUMB_W, TILE, grayscale,
     rgba_bytes,
 };
-use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
 pub use find::Find;
 use find::find_bar;
 pub use navigation::shortcuts;
@@ -414,6 +414,32 @@ impl ViewDefaults {
     }
 }
 
+/// What the page layout depends on: the zoom and device scale it was fitted to, the content
+/// width, the layout and its options, the view's rotation (pages swap sides on a quarter
+/// turn), and the document's pages and edit generation.
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutKey {
+    zoom: u32,
+    content_w: u32,
+    ppp: u32,
+    layout: PageLayout,
+    cover: bool,
+    show_page_gaps: bool,
+    rotation: u16,
+    generation: u64,
+}
+
+/// A document's page layout: a rect per page in content coordinates (origin at the scroll
+/// content's top-left), the page index range and vertical band of each row (rows are laid out
+/// top to bottom, their bands disjoint), and the content height.
+struct Layout {
+    rects: Vec<Rect>,
+    rows: Vec<(usize, usize, Rect)>,
+    content_h: f32,
+}
+
+/// The signed-documents banner a view shows: icon, colour, template and its argument.
+type SignBanner = Option<(&'static str, Color32, &'static str, String)>;
 /// A historical snapshot opened from another document: View signed version opens the bytes
 /// a signature covers, View revision an earlier incremental revision. Repeats reuse the tab,
 /// and the tab and notice bar name what it is, instead of piling up identical tabs.
@@ -579,6 +605,18 @@ pub struct DocView {
     page_count: usize,
     /// Page heights in points (view space), for mapping text positions to scroll offsets.
     page_heights: Vec<f32>,
+    /// The page layout as last built, with what it was built from: rebuilding the rects (and
+    /// the row bands the viewport binary-searches) is work a frame only redoes when the zoom,
+    /// the layout or the document changed.
+    layout_cache: Option<(LayoutKey, std::sync::Arc<Layout>)>,
+    /// The signed-documents banner as last built, with a fingerprint of what it can depend on:
+    /// the document's bytes and edit generation, and each signature's verdict. Building its
+    /// sentence is string work a frame does not need to redo.
+    sign_banner: Option<(u64, SignBanner)>,
+    /// Byte totals of the raster caches (thumbnails, pages, tiles) and the entry counts they
+    /// were counted at, kept across a frame's uploads: each admission would otherwise fold over
+    /// every cached texture.
+    cache_bytes: Option<CacheBytes>,
     /// Screen rects of the pages drawn last frame (hit-testing, tests, automation).
     screen_rects: Vec<(usize, Rect)>,
     screen_xforms: Vec<(usize, PageXform)>,
@@ -616,7 +654,7 @@ pub struct DocView {
     pub pending_edit: Option<Edit>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
-    pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,
+    pub(crate) edit_lines: HashMap<usize, (u64, std::sync::Arc<Vec<pdfcraft_engine::TextBlock>>)>,
     pub line_editor: Option<crate::edit_text_ui::LineEditor>,
     /// The paragraph editor whose edit was just queued. It opens again with its typing if the
     /// edit fails, as a refused form field does.
@@ -628,7 +666,7 @@ pub struct DocView {
     pub(crate) text_background: crate::edit_text_ui::TextBackground,
     pub(crate) move_background: crate::content_ui::MoveBackground,
     /// Edit text & images: the images per page (by document generation), and the selected one.
-    pub(crate) edit_images: HashMap<usize, (u64, Vec<pdfcraft_engine::PageImage>)>,
+    pub(crate) edit_images: HashMap<usize, (u64, std::sync::Arc<Vec<pdfcraft_engine::PageImage>>)>,
     pub(crate) objects: crate::object_ui::ObjectSelection,
     pub image_selection: Option<crate::edit_text_ui::ImageSelection>,
     /// Select tool: the picture clicked, to copy in its original format.
@@ -774,6 +812,36 @@ pub enum ViewAction {
     CameraLevel,
     /// After Enhance page: leave the tool for this command (Crop pages, Organize pages).
     CameraNext(&'static str),
+}
+
+impl DocView {
+    /// The signed-documents banner (icon, colour, template, argument), kept from last frame
+    /// with a fingerprint of what it can depend on: the document's bytes and edit generation,
+    /// and each signature's verdict (a validation can change it). Building the certified
+    /// banner's sentence is string work a frame does not need to redo.
+    fn sign_banner(&mut self, doc: &pdfcraft_engine::Document) -> Option<(&'static str, Color32, &'static str, String)> {
+        use std::hash::{Hash, Hasher};
+        let mut key = std::hash::DefaultHasher::new();
+        (std::sync::Arc::as_ptr(&doc.bytes) as usize, doc.edit_generation(), doc.signatures.len()).hash(&mut key);
+        for s in doc.signatures.iter() {
+            (
+                s.signed,
+                s.certify.is_some(),
+                s.status == pdfcraft_engine::SignatureStatus::Valid,
+                s.status == pdfcraft_engine::SignatureStatus::Invalid,
+            )
+                .hash(&mut key);
+        }
+        let key = key.finish();
+        if let Some((k, banner)) = &self.sign_banner
+            && *k == key
+        {
+            return banner.as_ref().map(|(icon, color, template, argument)| (*icon, *color, *template, argument.clone()));
+        }
+        let banner = crate::sign_ui::banner(&doc.signatures);
+        self.sign_banner = Some((key, banner.clone()));
+        banner
+    }
 }
 
 /// Default page right-click menu actions.
@@ -986,6 +1054,9 @@ impl DocView {
             viewport_h: 600.0,
             page_count: info.pages.len(),
             page_heights: info.pages.iter().map(|p| p.height).collect(),
+            layout_cache: None,
+            sign_banner: None,
+            cache_bytes: None,
             screen_rects: Vec::new(),
             screen_xforms: Vec::new(),
             screen_ppp: 1.0,
@@ -1526,11 +1597,11 @@ fn paint_page_tiles(
 /// Images parsed once per page and document edit generation, shared by painting and menus.
 fn cached_edit_images<'a>(view: &'a mut DocView, doc: &pdfcraft_engine::Document, page: usize) -> &'a [pdfcraft_engine::PageImage] {
     let generation = doc.edit_generation();
-    let entry = view.edit_images.entry(page).or_insert_with(|| (generation, doc.page_images(page)));
+    let entry = view.edit_images.entry(page).or_insert_with(|| (generation, std::sync::Arc::new(doc.page_images(page))));
     if entry.0 != generation {
-        *entry = (generation, doc.page_images(page));
+        *entry = (generation, std::sync::Arc::new(doc.page_images(page)));
     }
-    &entry.1
+    entry.1.as_slice()
 }
 
 fn draw_page(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, i: usize) {
@@ -1987,7 +2058,7 @@ fn draw_pages(
                 info,
                 &|page, index| doc.annotation_deletable(page, index),
                 prefs,
-                comments::MenuRights { allowed, can_paste: can_paste_comments, can_modify },
+                comments::MenuRights { allowed, can_paste: can_paste_comments, can_modify, can_copy: doc.allows_copying() },
             );
             return;
         }
@@ -2396,11 +2467,17 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // Text layers: visible pages for selection, every page while a search is active. (Select All
     // of the document needs no more: shown pages highlight as their text comes, and Copy reads
     // the rest, as text far away is let go to bound memory.)
-    let need_text = |p: &usize| !view.texts.contains_key(p) && !view.text_failed.contains(p);
+    let find_query = view.find.as_ref().filter(|f| !f.case_query.trim().is_empty());
+    let need_text = |p: &usize| {
+        !view.texts.contains_key(p)
+            && !view.text_failed.contains(p)
+            && !(find_query.is_some_and(|f| f.scanned.contains(p)) && !visible_now.contains(p))
+    };
     let mut text_pages: Vec<usize> = if hand { Vec::new() } else { visible_now.iter().copied().filter(need_text).collect() };
-    if view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
+    if find_query.is_some() {
         let n = info.pages.len();
-        let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
+        let mut queued: std::collections::HashSet<usize> = text_pages.iter().copied().collect();
+        let rest = (0..n).map(|k| (cur + k) % n).filter(need_text).filter(|p| queued.insert(*p));
         text_pages.extend(rest);
     }
     queue.extend(text_pages.into_iter().map(|page| RenderRequest {
@@ -2735,6 +2812,73 @@ fn finish_sign_requests(app: &mut PdfCraftApp, index: usize, mut tool: QuickTool
     tool
 }
 
+impl DocView {
+    /// The document's page layout, cached: a frame rebuilds it only when the zoom, the device
+    /// scale, the content width, the layout or the document changed.
+    fn page_layout(&mut self, info: &DocInfo, content_w: f32, ppp: f32, generation: u64) -> std::sync::Arc<Layout> {
+        let key = LayoutKey {
+            zoom: self.zoom.to_bits(),
+            content_w: content_w.to_bits(),
+            ppp: ppp.to_bits(),
+            layout: self.layout,
+            cover: self.cover,
+            show_page_gaps: self.show_page_gaps,
+            rotation: self.rotation,
+            generation,
+        };
+        if let Some((k, layout)) = &self.layout_cache
+            && *k == key
+        {
+            return layout.clone();
+        }
+        // Rows are grouped as the page rects come from `layout`: single-file one page per row,
+        // two-up in pairs, with a cover page's first page alone. Each row's band is its pages'
+        // union; the bands are disjoint and grow downwards, which is what lets the viewport
+        // binary-search them.
+        let rects = self.layout(info, content_w, ppp);
+        let mut rows: Vec<(usize, usize, Rect)> = Vec::new();
+        match self.layout {
+            PageLayout::Single => rows = rects.iter().enumerate().map(|(i, r)| (i, i + 1, *r)).collect(),
+            PageLayout::TwoUp => {
+                let mut first = 0;
+                if self.cover && !rects.is_empty() {
+                    rows.push((0, 1, rects[0]));
+                    first = 1;
+                }
+                while first < rects.len() {
+                    let end = first.saturating_add(2).min(rects.len());
+                    let band = rects[first..end].iter().copied().reduce(Rect::union).unwrap_or(Rect::NOTHING);
+                    rows.push((first, end, band));
+                    first = end;
+                }
+            }
+        }
+        let content_h = rows.last().map_or(0.0, |(_, _, band)| band.bottom() + MARGIN);
+        let layout = std::sync::Arc::new(Layout { rects, rows, content_h });
+        self.layout_cache = Some((key, layout.clone()));
+        layout
+    }
+}
+
+/// The pages in and near the viewport, from the layout's rows. Rows are laid out top to bottom
+/// with disjoint vertical bands, so the candidates are one contiguous run of rows, found by a
+/// binary search instead of walking every page of a long document each frame. The run is a
+/// superset (whole rows, expanded like the draw loop's own margin); the loop's per-page check
+/// decides what actually draws.
+fn visible_candidates(layout: &Layout, viewport: Rect, ppp: f32) -> Vec<usize> {
+    if layout.rects.is_empty() {
+        return Vec::new();
+    }
+    const NEAR: f32 = 400.0;
+    // One device pixel of slack, so a hairline row snapped onto an edge stays a candidate.
+    let slack = 1.0 / ppp.max(1.0);
+    let top = viewport.top() - NEAR - slack;
+    let bottom = viewport.bottom() + NEAR + slack;
+    let first = layout.rows.partition_point(|(_, _, band)| band.bottom() < top);
+    let last = layout.rows.partition_point(|(_, _, band)| band.top() <= bottom);
+    layout.rows[first..last].iter().flat_map(|&(a, b, _)| a..b).collect()
+}
+
 /// When not scrolling continuously, only one row is shown at a time: the current page, or the
 /// current two-page spread (with the cover rule). These indices drive paging, which pages are
 /// drawn, and the content height (#752). Empty for a document with no pages.
@@ -2936,6 +3080,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     if close_requested_tab(app, index) {
         return;
     }
+    // In Preferences ▸ Date format, or why it can't be stamped into the PDF. Kept for the
+    // hour: the same stamp goes into everything placed this frame.
+    let (today, date_text) = app.today_stamp();
     let Some(doc) = app.session.get(app.views[index].id) else { return };
     let info = &doc.info;
     let paper = app.session.reading_colors(app.views[index].id).and_then(|c| c.params).map_or(Color32::WHITE, |p| {
@@ -2966,7 +3113,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // Security, stay as they are.
     let secured = show_secured_notice && doc.security_summary().is_some_and(|s| !(s.owner || (s.permissions.modify() && s.permissions.assemble())));
     let repaired = !doc.repair_log().is_empty();
-    let notice = notices(view, doc, secured, repaired, crate::sign_ui::banner(&doc.signatures), ui, &t);
+    // The signed-documents banner is built once and kept (see `DocView::sign_banner`).
+    let banner = view.sign_banner(doc);
+    let notice = notices(view, doc, secured, repaired, banner, ui, &t);
     apply_notice(app, index, notice);
     let Some(doc) = app.session.get(app.views[index].id) else { return };
     let info = &doc.info;
@@ -3002,11 +3151,15 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let (auto_delta, edge_delta) = auto_scroll_deltas(ui, view, avail, unobstructed, invert_middle);
 
     let content_w = view.content_width(info, avail.width());
-    let rects = view.layout(info, content_w, ui.ctx().pixels_per_point());
+    // The layout is cached: a frame rebuilds it only when the zoom, the device scale, the
+    // content width, the layout or the document changed, and its row bands are what keeps a
+    // long document's frame from walking its pages.
+    let layout = view.page_layout(info, content_w, ui.ctx().pixels_per_point(), doc.edit_generation());
+    let rects = &layout.rects;
     // When not scrolling continuously, only one row is shown at a time: the current page, or the
     // current two-page spread (with the cover rule). These indices drive paging, which pages are
     // drawn, and the content height (#752). Empty for a document with no pages.
-    let row = shown_row(view, &rects);
+    let row = shown_row(view, rects);
     let middle_gesture = view.auto_scroll.blocks_input();
     reset_interrupted_wheel(ui, view, zoom_delta != 1.0 || key_scroll != 0.0 || auto_delta != Vec2::ZERO || edge_delta != Vec2::ZERO);
     // Not scrolling: when the whole page or spread fits, the wheel would do nothing, so it turns
@@ -3014,7 +3167,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // (#1924, `single_page_wheel_edge`). Touch drags are untouched: with
     // nothing to pan, touch users turn pages with the rail buttons, the page box and the arrow
     // keys. Runs before `visible_pages` so the frame that turns the page draws it.
-    let (single_paging, edge_turned) = single_page_paging(ui, view, &PagingCx { row: &row, rects: &rects, avail, middle_gesture, unobstructed });
+    let (single_paging, edge_turned) = single_page_paging(ui, view, &PagingCx { row: &row, rects, avail, middle_gesture, unobstructed });
     let now = ui.input(|i| i.time);
     let animates = app.animation_effects.animates(app.motion.reduced);
     let wheel_enabled = navigation_enabled && unobstructed && !middle_gesture;
@@ -3026,10 +3179,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let glide = step_glide(ui, view, avail, &motion);
     // The wheel may have turned the page above: draw the row it turned to. Measured from the old
     // row, the jump to the new page scrolled both out of view, a blank frame on every turn forward.
-    let row = shown_row(view, &rects);
+    let row = shown_row(view, rects);
     let visible_pages: Vec<usize> = if view.continuous { (0..rects.len()).collect() } else { row.clone() };
     let (y_shift, content_h) = if view.continuous {
-        (0.0, rects.iter().map(|r| r.bottom()).reduce(f32::max).map(|bottom| bottom + MARGIN).unwrap_or(0.0))
+        (0.0, layout.content_h)
     } else {
         // Only the current row scrolls into view; the content is its bounding box plus margins.
         match row.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union) {
@@ -3041,7 +3194,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let mut scroll = page_scroll_area(
         ui,
         view,
-        &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand: app.quick_tool == QuickTool::Hand },
+        &ScrollGeometry { rects, y_shift, content_w, content_h, avail, middle_gesture, hand: app.quick_tool == QuickTool::Hand },
     );
     let ppp = ui.ctx().pixels_per_point();
     let scale = view.render_scale(ppp);
@@ -3071,9 +3224,6 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let signature = app.signature.clone();
     let initials = app.initials.clone();
     let author = app.comment_prefs.author.clone();
-    let today = app.session.today();
-    // In Preferences ▸ Date format, or why it can't be stamped into the PDF.
-    let date_text = crate::date_text_for_pdf(&app.session);
     let by_line = app.session.stamp_by_line(&author);
     let custom_stamp = match tool {
         QuickTool::CustomStamp(i) => app.custom_stamps.get(i).cloned(),
@@ -3100,7 +3250,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     view.move_background.prepare(ui.ctx(), doc, &view.content, scale);
 
-    scroll = refine_goto_point(scroll, view, &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand });
+    scroll = refine_goto_point(scroll, view, &ScrollGeometry { rects, y_shift, content_w, content_h, avail, middle_gesture, hand });
     let selection_wheel = view.selection_drag && navigation_enabled && unobstructed && !single_paging && ui.rect_contains_pointer(avail);
     let env = PageEnv {
         added: &added,
@@ -3143,7 +3293,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         precise_scroll,
         prefs,
         preparing,
-        rects: &rects,
+        rects,
         redact_mark,
         scale,
         selection_wheel,
@@ -3171,6 +3321,12 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     };
     let mut page_out = PageOut::default();
     let out = page_scroll(ui, scroll, egui::Id::unique(("page-view-scope", view.id)), app.show_page_edge_shadows, |ui, viewport| {
+        // The pages the frame draws: in a continuous view, the rows in and near the viewport,
+        // found by a binary search over the layout's row bands (rows are laid out top to bottom
+        // with disjoint bands, so the candidates are one contiguous run). In a single-page or
+        // two-page view, only the current row is drawn.
+        let visible_pages = if view.continuous { visible_candidates(&layout, viewport, ppp) } else { visible_pages.clone() };
+        let env = PageEnv { visible_pages: &visible_pages, ..env };
         draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview)
     });
     let PageOut {

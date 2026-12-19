@@ -24,7 +24,7 @@ pub(super) struct TextDevice {
     depth: usize,
     /// The outermost open `/ActualText` replacement: its depth, text and the glyphs drawn inside
     /// it (with no text of their own yet).
-    actual: Option<(usize, String, Vec<Drawn>)>,
+    pub(super) actual: Option<(usize, String, Vec<Drawn>)>,
     /// Every `/ActualText` replacement made on the page.
     pub(super) replaced: Vec<Replaced>,
     /// Visible page bounds in view space (`intersected_crop_box` after `initial_transform`).
@@ -34,6 +34,11 @@ pub(super) struct TextDevice {
     actual_filtered: bool,
     actual_cropped: bool,
     partial_replacement: bool,
+    /// A glyph past [`MAX_GLYPHS`] was dropped; extraction refuses the page instead of growing
+    /// unbounded from hostile content.
+    overflow: bool,
+    /// What is left of [`MAX_ACTUAL_TEXT`] for this page.
+    actual_budget: usize,
 }
 
 /// An `/ActualText` replacement: the glyph standing for it in `TextDevice::glyphs` (none for an
@@ -57,8 +62,18 @@ const MAX_CELLS: i64 = 4096;
 /// their unmarked redraws (the text reads twice, as it would without `/ActualText`).
 const MAX_REDRAW_WORK: usize = 1 << 22;
 
+/// Most `/ActualText` bytes one page decodes and keeps. A span keeps its replacement twice (in the
+/// glyph standing for it and in `replaced`), and a named property can be reused by any number of
+/// spans, so each one is charged both copies up front. Past it a span is read as if it had no
+/// replacement: its glyphs keep their own Unicode.
+pub(super) const MAX_ACTUAL_TEXT: usize = 32 << 20;
+
 /// Most replacement text bytes the redraw dedupe in `TextDevice::finish` copies on one page.
 pub(super) const MAX_REDRAW_TEXT: usize = 1 << 22;
+
+/// Most glyphs one page's text extraction may keep. A glyph is a heap-backed `String` plus
+/// geometry; without a cap, a small compressed content stream can allocate gigabytes.
+const MAX_GLYPHS: usize = 1_000_000;
 
 #[cfg(test)]
 thread_local! {
@@ -118,6 +133,22 @@ impl TextDevice {
             actual_filtered: false,
             actual_cropped: false,
             partial_replacement: false,
+            overflow: false,
+            actual_budget: MAX_ACTUAL_TEXT,
+        }
+    }
+
+    fn add_glyph(&mut self, glyph: Drawn) {
+        if self.glyphs.len() < MAX_GLYPHS {
+            self.glyphs.push(glyph);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn add_glyphs(&mut self, glyphs: impl IntoIterator<Item = Drawn>) {
+        for glyph in glyphs {
+            self.add_glyph(glyph);
         }
     }
 
@@ -139,19 +170,19 @@ impl TextDevice {
             return;
         }
         if cropped {
-            self.glyphs.extend(drawn.into_iter().filter(|d| !d.2.text.chars().all(|c| c.is_control())));
+            self.add_glyphs(drawn.into_iter().filter(|d| !d.2.text.chars().all(|c| c.is_control())));
             return;
         }
         let Some(glyph) = merge(&drawn, text.clone()) else {
-            self.glyphs.extend(drawn.into_iter().filter(|d| !d.2.text.chars().all(char::is_control)));
+            self.add_glyphs(drawn.into_iter().filter(|d| !d.2.text.chars().all(char::is_control)));
             return;
         };
         let originals = drawn.iter().filter(|d| !d.2.text.chars().all(char::is_control)).map(|d| (d.2.text.clone(), d.2.rect)).collect();
         let at = if text.chars().all(char::is_control) {
             None
         } else {
-            self.glyphs.push(glyph);
-            Some(self.glyphs.len() - 1)
+            self.add_glyph(glyph);
+            Some(self.glyphs.len().saturating_sub(1))
         };
         self.replaced.push(Replaced { at, text, originals });
     }
@@ -221,7 +252,7 @@ impl TextDevice {
         let mut i = 0;
         while let Some(g) = glyphs.get(i) {
             let Some((range, k)) = redraws.next_if(|(range, _)| range.start == i) else {
-                self.glyphs.push(g.clone());
+                self.add_glyph(g.clone());
                 i += 1;
                 continue;
             };
@@ -230,7 +261,7 @@ impl TextDevice {
             // Each redraw takes its own copy of the replacement, and one long replacement can
             // have many redraws: past the budget a redraw keeps its glyphs, as past the work budget.
             let Some(left) = text_left.checked_sub(replacement.len()) else {
-                self.glyphs.extend_from_slice(run);
+                self.add_glyphs(run.iter().cloned());
                 i = range.end.max(i + 1);
                 continue;
             };
@@ -240,8 +271,8 @@ impl TextDevice {
             REDRAW_TEXT_BYTES.with(|c| c.set(c.get() + text.len()));
             if !text.chars().all(char::is_control) {
                 match merge(run, text) {
-                    Some(glyph) => self.glyphs.push(glyph),
-                    None => self.glyphs.extend_from_slice(run),
+                    Some(glyph) => self.add_glyph(glyph),
+                    None => self.add_glyphs(run.iter().cloned()),
                 }
             }
             i = range.end.max(i + 1);
@@ -346,8 +377,14 @@ impl<'a> Device<'a> for TextDevice {
             direction: direction.map(|d| d as f32),
         };
         match &mut self.actual {
-            Some((_, _, drawn)) => drawn.push((dir, direction, glyph)),
-            None => self.glyphs.push((dir, direction, glyph)),
+            Some((_, _, drawn)) => {
+                if drawn.len() < MAX_GLYPHS {
+                    drawn.push((dir, direction, glyph));
+                } else {
+                    self.overflow = true;
+                }
+            }
+            None => self.add_glyph((dir, direction, glyph)),
         }
     }
     fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {}
@@ -361,8 +398,18 @@ impl<'a> Device<'a> for TextDevice {
     }
     fn actual_text(&mut self, text: &[u8]) {
         // A replacement nested in another is already covered by the outer one.
-        if self.actual.is_none() && self.excluded_depth.is_none() {
-            self.actual = Some((self.depth, pdfcraft_cos::PdfString::literal(text).to_text(), Vec::new()));
+        if self.actual.is_none() && self.excluded_depth.is_none() && text.len() <= self.actual_budget {
+            let raw = text.len();
+            let text = pdfcraft_cos::PdfString::literal(text).to_text();
+            // The raw bytes read, or the two copies kept, whichever is more (and never nothing).
+            let charge = raw.max(text.len().saturating_mul(2)).max(1);
+            if charge > self.actual_budget {
+                // too much for what is left: no replacement is opened, and the bytes read are still spent
+                self.actual_budget = self.actual_budget.saturating_sub(raw.max(1));
+                return;
+            }
+            self.actual_budget -= charge;
+            self.actual = Some((self.depth, text, Vec::new()));
         }
     }
     fn end_marked_content(&mut self) {
@@ -398,6 +445,9 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     interpret_page(p, &mut ctx, &mut dev);
     // A replacement the content never closed ends with the page.
     dev.finish();
+    if dev.overflow {
+        return Err(format!("the page has more than {MAX_GLYPHS} glyphs; its text is too complex to extract safely"));
+    }
     if dev.partial_replacement {
         return Err("a replacement text span mixes included and excluded content; disable the exclusions to count this page".into());
     }

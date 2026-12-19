@@ -53,3 +53,68 @@ fn a_change_inside_nested_marked_content_touches_every_enclosing_mcid() {
     assert_eq!(changed, HashSet::from([0, 1]));
     assert_eq!(empty, HashSet::from([1]));
 }
+
+/// Every changed operator marked every open marked-content span again, so nesting times changed
+/// operators was the work. A change now marks the innermost span, which passes it up as it
+/// closes: 5 000 nested spans (below the overlay's nesting cap) around 50 000 redacted strings, a
+/// quarter of a billion steps before, still lose every description.
+#[test]
+fn deeply_nested_spans_around_many_changes_are_cleaned_in_linear_work() {
+    const DEPTH: usize = 5_000;
+    const SHOWN: usize = 50_000;
+    let mut src = b"BT /F1 10 Tf 10 100 Td ".to_vec();
+    src.extend(b"/Span <</ActualText (LEAK)>> BDC ".repeat(DEPTH));
+    src.extend(b"(S) Tj 0 0 Td ".repeat(SHOWN));
+    src.extend(b"EMC ".repeat(DEPTH));
+    src.extend(b"ET");
+    let mut doc = one_page(&src, "", vec![]);
+    mark(&mut doc, 0, &[[5.0, 95.0, 20.0, 110.0]], "");
+    let started = std::time::Instant::now();
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!((r.glyphs, r.replacement_text), (SHOWN, DEPTH), "{:?}", (r.glyphs, r.replacement_text));
+    assert!(!content(&doc, 0).contains("LEAK"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+}
+
+/// The layers that are off were found by searching one file-supplied list for every entry of the
+/// other: 100 000 groups each way cost ten billion comparisons. Sets make it linear.
+#[test]
+fn many_layers_are_classified_in_linear_work() {
+    use crate::sanitize::{Hidden, scan};
+    const N: usize = 100_000;
+    let mut doc = one_page(b"", "", vec![]);
+    let groups: Vec<Object> =
+        (0..N).map(|i| Object::Ref(doc.add(Object::Dict(Dict::from_iter([(b"Name".to_vec(), Object::Int(i as i64))]))))).collect();
+    let off = groups[..N / 2].to_vec();
+    let mut config = Dict::new();
+    config.set(b"OFF".to_vec(), Object::Array(off));
+    let mut properties = Dict::new();
+    properties.set(b"OCGs".to_vec(), Object::Array(groups.clone()));
+    properties.set(b"D".to_vec(), Object::Dict(config));
+    let catalog = doc.root().unwrap();
+    doc.update_dict(catalog, |d| d.set(b"OCProperties".to_vec(), Object::Dict(properties))).unwrap();
+    let started = std::time::Instant::now();
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert_eq!(counts[&Hidden::HiddenLayers], N / 2);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+}
+
+/// The hidden-information scan read the whole page tree again for every page: 20 000 pages cost
+/// 400 million page visits. It reads the tree once per pass now.
+#[test]
+fn a_scan_of_many_pages_reads_the_page_tree_once() {
+    use crate::sanitize::{Hidden, scan};
+    const N: usize = 20_000;
+    let kids: String = (0..N).map(|i| format!("{} 0 R ", 4 + i)).collect();
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {N} /MediaBox [0 0 300 300] >>").into_bytes(),
+        stream("", b"BT 3 Tr (x) Tj ET"),
+    ];
+    objs.extend((0..N).map(|_| b"<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>".to_vec()));
+    let doc = pdf(objs);
+    let started = std::time::Instant::now();
+    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
+    assert_eq!(counts[&Hidden::HiddenText], N, "one invisible glyph on every page");
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+}

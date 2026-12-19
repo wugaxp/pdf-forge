@@ -43,6 +43,41 @@ pub fn ui_chinese_fonts() -> Vec<&'static CraftFont> {
     CRAFT_FONTS.iter().filter(|f| f.covers("Hans")).collect()
 }
 
+/// The `Hant` craft-fonts faces for Traditional Chinese interface text, in manifest order.
+/// Empty when the build input has no Traditional Chinese face: the Simplified face still draws
+/// the shared ideographs, with Simplified glyph forms.
+pub fn ui_traditional_chinese_fonts() -> Vec<&'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.covers("Hant")).collect()
+}
+
+/// The `Kore`/`Hang` craft-fonts faces for Korean interface text, in manifest order.
+pub fn ui_korean_fonts() -> Vec<&'static CraftFont> {
+    CRAFT_FONTS.iter().filter(|f| f.covers("Kore") || f.covers("Hang")).collect()
+}
+
+/// The face for Simplified Chinese text written into PDFs: the Regular `Hans` face, else any
+/// other. `None` without craft-fonts or when its revision has no Chinese face (the Add Text
+/// editor then keeps the text but cannot draw it, as it does for Arabic or Thai without a face).
+pub fn document_chinese_font() -> Option<&'static CraftFont> {
+    let hans = || CRAFT_FONTS.iter().filter(|f| f.covers("Hans"));
+    hans().find(|f| f.style == "Regular").or_else(|| hans().next())
+}
+
+/// The face for Traditional Chinese text written into PDFs: the Regular `Hant` face, else any
+/// other. `None` without a Traditional Chinese face; callers then draw the text with the
+/// Simplified face, whose Han coverage is the same but whose glyph forms are Simplified.
+pub fn document_traditional_chinese_font() -> Option<&'static CraftFont> {
+    let hant = || CRAFT_FONTS.iter().filter(|f| f.covers("Hant"));
+    hant().find(|f| f.style == "Regular").or_else(|| hant().next())
+}
+
+/// The face for Korean text written into PDFs: the Regular `Kore`/`Hang` face, else any other.
+/// `None` without craft-fonts or when it has no Korean face.
+pub fn document_korean_font() -> Option<&'static CraftFont> {
+    let korean = || CRAFT_FONTS.iter().filter(|f| f.covers("Kore") || f.covers("Hang"));
+    korean().find(|f| f.style == "Regular").or_else(|| korean().next())
+}
+
 /// The `Arab` craft-fonts faces for Arabic-script interface text (file names, document titles),
 /// in manifest order. Empty when built without craft-fonts or when it has no Arabic face.
 pub fn ui_arabic_fonts() -> Vec<&'static CraftFont> {
@@ -108,21 +143,24 @@ fn hebrew_face(faces: &[CraftFont], bold: bool) -> Option<&CraftFont> {
     hebr().find(|f| f.style == style).or_else(|| hebr().find(|f| f.style == "Regular")).or_else(|| hebr().next())
 }
 
-/// Interface CJK faces in fallback order for the UI language: Simplified Chinese first when
-/// `prefer_hans`, otherwise Japanese first (the historical default).
+/// Interface CJK faces in fallback order for the UI language: the preferred script's faces first
+/// (`"Hans"`, `"Hant"` or `"Jpan"`), then the Japanese UI face, then the rest. An empty preference
+/// means Japanese first (the historical default). Traditional Chinese and Korean faces take their
+/// place after the preferred group; their scripts don't overlap other than through Han characters.
 ///
 /// The order matters beyond glyph shapes. egui renders each character with the FIRST face that
 /// has its glyph, so with Japanese first a Simplified-only character (e.g. U+6B22 欢, absent
 /// from Japanese faces) lands in a different face than its neighbours; the mixed vertical
 /// metrics then sink it below the line. Preferring the UI language's face keeps one line in
 /// one face with one baseline.
-pub fn ui_cjk_fonts(prefer_hans: bool) -> Vec<&'static CraftFont> {
-    order_cjk(CRAFT_FONTS.iter(), prefer_hans)
+pub fn ui_cjk_fonts(preferred: &str) -> Vec<&'static CraftFont> {
+    order_cjk(CRAFT_FONTS.iter(), preferred)
 }
 
-fn order_cjk<'a>(faces: impl IntoIterator<Item = &'a CraftFont>, prefer_hans: bool) -> Vec<&'a CraftFont> {
-    let mut out: Vec<&'a CraftFont> = faces.into_iter().filter(|f| f.covers("Hans") || f.covers("Jpan")).collect();
-    let first = if prefer_hans { "Hans" } else { "Jpan" };
+fn order_cjk<'a>(faces: impl IntoIterator<Item = &'a CraftFont>, preferred: &str) -> Vec<&'a CraftFont> {
+    let mut out: Vec<&'a CraftFont> =
+        faces.into_iter().filter(|f| f.covers("Hans") || f.covers("Hant") || f.covers("Jpan") || f.covers("Kore") || f.covers("Hang")).collect();
+    let first = if preferred.is_empty() { "Jpan" } else { preferred };
     // The preferred script's faces first (a face covering both counts as preferred); within each
     // group the Japanese UI face (BIZ UDPGothic, not a serif) leads, otherwise manifest order
     // (the sort is stable).
@@ -242,19 +280,52 @@ mod tests {
         let inter = CraftFont { family: "Inter", style: "Regular", scripts: LATN, bytes: BYTES };
         let faces = [biz_bold, biz, hans, inter];
         // Chinese mode: the Hans group first (manifest order), then Japanese.
-        let zh: Vec<&str> = order_cjk([&faces[0], &faces[2], &faces[1]], true).iter().map(|f| f.family).collect();
+        let zh: Vec<&str> = order_cjk([&faces[0], &faces[2], &faces[1]], "Hans").iter().map(|f| f.family).collect();
         assert_eq!(zh, ["FakeHans", "BIZ UDPGothic", "BIZ UDPGothic"]);
         // Japanese mode keeps the historical default: the Japanese UI face first.
-        let ja: Vec<&str> = order_cjk([&faces[0], &faces[2], &faces[1]], false).iter().map(|f| f.family).collect();
+        let ja: Vec<&str> = order_cjk([&faces[0], &faces[2], &faces[1]], "Jpan").iter().map(|f| f.family).collect();
         assert_eq!(ja, ["BIZ UDPGothic", "BIZ UDPGothic", "FakeHans"]);
         // Latin-only faces are never interface CJK fallbacks.
-        assert!(order_cjk(&faces, true).iter().all(|f| f.covers("Hans") || f.covers("Jpan")));
+        assert!(order_cjk(&faces, "Hans").iter().all(|f| f.covers("Hans") || f.covers("Jpan")));
+        // Traditional Chinese and Korean faces join the stack after the preferred group.
+        static HANT: &[&str] = &["Hant"];
+        static KORE: &[&str] = &["Kore", "Hang"];
+        let hant = CraftFont { family: "FakeHant", style: "Regular", scripts: HANT, bytes: BYTES };
+        let kore = CraftFont { family: "FakeKore", style: "Regular", scripts: KORE, bytes: BYTES };
+        let mixed = [&faces[0], &faces[2], &faces[1], &hant, &kore, &faces[3]];
+        let zh: Vec<&str> = order_cjk(mixed, "Hans").iter().map(|f| f.family).collect();
+        assert_eq!(zh, ["FakeHans", "BIZ UDPGothic", "BIZ UDPGothic", "FakeHant", "FakeKore"]);
+        let ja: Vec<&str> = order_cjk(mixed, "Jpan").iter().map(|f| f.family).collect();
+        assert_eq!(ja, ["BIZ UDPGothic", "BIZ UDPGothic", "FakeHans", "FakeHant", "FakeKore"]);
+        assert!(!ja.contains(&"Inter"), "Latin-only faces stay out");
+        // Traditional Chinese mode prefers the Hant group over Japanese and Simplified faces,
+        // so shared characters keep Traditional glyph forms.
+        let hant_first: Vec<&str> = order_cjk(mixed, "Hant").iter().map(|f| f.family).collect();
+        assert_eq!(hant_first, ["FakeHant", "BIZ UDPGothic", "BIZ UDPGothic", "FakeHans", "FakeKore"]);
         // A serif listed first in the manifest never leads the Japanese group, in either mode.
         let mincho = CraftFont { family: "Shippori Mincho", style: "Regular", scripts: JPAN_LATN, bytes: BYTES };
-        let zh: Vec<&str> = order_cjk([&mincho, &faces[2], &faces[1]], true).iter().map(|f| f.family).collect();
+        let zh: Vec<&str> = order_cjk([&mincho, &faces[2], &faces[1]], "Hans").iter().map(|f| f.family).collect();
         assert_eq!(zh, ["FakeHans", "BIZ UDPGothic", "Shippori Mincho"]);
-        let ja: Vec<&str> = order_cjk([&mincho, &faces[2], &faces[1]], false).iter().map(|f| f.family).collect();
+        let ja: Vec<&str> = order_cjk([&mincho, &faces[2], &faces[1]], "Jpan").iter().map(|f| f.family).collect();
         assert_eq!(ja, ["BIZ UDPGothic", "Shippori Mincho", "FakeHans"]);
+    }
+
+    #[test]
+    fn korean_and_traditional_chinese_faces_follow_the_manifest() {
+        use crate::cjk_scripts::is_cjk_script;
+        let korean = CRAFT_FONTS.iter().filter(|f| f.covers("Kore") || f.covers("Hang")).count();
+        let hant = CRAFT_FONTS.iter().filter(|f| f.covers("Hant")).count();
+        assert_eq!(ui_korean_fonts().len(), korean);
+        assert_eq!(ui_traditional_chinese_fonts().len(), hant);
+        assert_eq!(document_korean_font().is_some(), korean > 0);
+        assert_eq!(document_traditional_chinese_font().is_some(), hant > 0);
+        // Korean and Traditional Chinese tags are CJK for the build rule, so their faces are
+        // embedded rather than skipped as non-CJK "other" fonts.
+        assert!(is_cjk_script("Kore") && is_cjk_script("Hang") && is_cjk_script("Hant-HK"));
+        // The face picked for the document is a Regular one when the manifest has one.
+        if let Some(face) = document_korean_font() {
+            assert_eq!(face.style, "Regular");
+        }
     }
 
     #[test]
@@ -293,7 +364,7 @@ mod tests {
         let ar: Vec<&str> = arabic(&faces).iter().map(|f| f.family).collect();
         assert_eq!(ar, ["FakeNaskh", "FakeKufi"]);
         // An Arabic face is never a CJK fallback, and the other way round.
-        assert!(order_cjk(&faces, false).iter().all(|f| f.family == "BIZ UDPGothic"));
+        assert!(order_cjk(&faces, "Jpan").iter().all(|f| f.family == "BIZ UDPGothic"));
         assert_eq!(ui_arabic_fonts().len(), CRAFT_FONTS.iter().filter(|f| f.covers("Arab")).count());
     }
 
@@ -314,11 +385,10 @@ mod tests {
         assert_eq!(document_hebrew_font(false).is_some(), CRAFT_FONTS.iter().any(|f| f.covers("Hebr")));
     }
 
-    /// `build.rs` embeds the Japanese CJK faces whole and any other CJK face only up to
-    /// `MAX_OTHER_CJK_BYTES` (the explicitly pinned native-only LXGW UI fallback has a separate
-    /// 16 MiB cap), so a checkout with a large Chinese or Korean face (craft-fonts has the
-    /// 16.4 MB Noto Sans CJK SC) leaves it out. The four Japanese faces of the pinned craft-fonts
-    /// are 24.1 MB.
+    /// `build.rs` embeds the Japanese CJK faces, Noto Sans CJK SC and Noto Sans TC whole, and any
+    /// other CJK face only up to `MAX_OTHER_CJK_BYTES` (the explicitly pinned native-only LXGW UI
+    /// fallback has a separate 16 MiB cap). The pinned craft-fonts Japanese faces are 24.1 MB,
+    /// Noto Sans CJK SC is 16.4 MB and Noto Sans TC is 7.1 MB, so the whole set stays under 53 MB.
     #[test]
     fn cjk_faces_follow_the_size_rule() {
         use crate::cjk_scripts::{MAX_NATIVE_UI_CJK_BYTES, MAX_OTHER_CJK_BYTES, NATIVE_UI_CJK_FAMILIES, WHOLE_CJK_FAMILIES, is_cjk_script};
@@ -335,7 +405,7 @@ mod tests {
             assert!(u64::try_from(len).is_ok_and(|n| n <= cap), "{} is embedded at {len} bytes", face.name());
         }
         let bytes: usize = whole.iter().map(|f| f.bytes.len()).sum();
-        assert!(bytes < 25_000_000, "{bytes} bytes of Japanese faces");
+        assert!(bytes < 53_000_000, "{bytes} bytes of whole CJK faces");
     }
 
     /// The bundled Inter faces carry the Latin, Greek and Cyrillic letters the craft-fonts faces

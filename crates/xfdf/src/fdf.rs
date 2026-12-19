@@ -42,13 +42,23 @@ struct FdfCopy<'a> {
     objects: Vec<Object>,
     numbers: HashMap<ObjRef, u32>,
     pending: Vec<(ObjRef, usize)>,
+    /// The leaf pages of the source document, by identity: whatever their `/Type` says (or does not).
+    source_pages: HashSet<ObjRef>,
     nodes: usize,
     bytes: usize,
 }
 
 impl<'a> FdfCopy<'a> {
     fn new(doc: &'a Document) -> Self {
-        Self { doc, objects: Vec::new(), numbers: HashMap::new(), pending: Vec::new(), nodes: MAX_FDF_OBJECTS, bytes: MAX_FDF_BYTES }
+        Self {
+            doc,
+            objects: Vec::new(),
+            numbers: HashMap::new(),
+            pending: Vec::new(),
+            source_pages: HashSet::new(),
+            nodes: MAX_FDF_OBJECTS,
+            bytes: MAX_FDF_BYTES,
+        }
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), DataError> {
@@ -178,7 +188,7 @@ impl<'a> FdfCopy<'a> {
         while let Some((source, index)) = self.pending.get(cursor).copied() {
             // ISO 32000-2 §7.3.10: an absent or stale reference denotes null. Keep reader
             // errors distinct so damaged objects cannot be silently lost during export.
-            let value = if doc.generation(source.num) != source.generation {
+            let value = if doc.generation(source.num) != source.generation || self.source_pages.contains(&source) {
                 std::sync::Arc::new(Object::Null)
             } else {
                 match doc.try_get(source.num) {
@@ -247,6 +257,8 @@ pub fn export_fdf(doc: &Document, comments: bool, fields: bool, file: &str) -> R
         // Keep the page/array owners once. Handles retain positions, never annotation
         // bodies: the document cache can evict and reparse even a repeated source reference.
         let pages = pdfcraft_model::pages(doc);
+        // Page discovery accepts a leaf with no /Type: the export keeps these out by reference too.
+        copy.source_pages = pages.iter().map(|p| p.obj).collect();
         let mut arrays = Vec::new();
         let mut picked: Vec<(Option<ObjRef>, usize, usize)> = Vec::new();
         for (pi, page) in pages.iter().enumerate() {
@@ -419,16 +431,27 @@ pub(crate) fn walk_fdf(
         let full = if prefix.is_empty() { t } else { format!("{prefix}.{t}") };
         budget.spend(0, full.len())?;
         if let Some(v) = d.get(b"V").map(|v| fdf.resolve(v)) {
-            let vals: Vec<String> = match &*v {
-                Object::String(s) => vec![s.to_text()],
-                Object::Name(n) => vec![pdfcraft_forms::name_text(n)],
+            // Each value is charged as it is decoded, before the next: an array of references to
+            // one long string is not decoded whole and then refused.
+            let mut vals: Vec<String> = Vec::new();
+            let keep = |vals: &mut Vec<String>, s: String, budget: &mut ImportBudget| -> Result<(), DataError> {
+                budget.spend(1, s.len())?;
+                vals.push(s);
+                Ok(())
+            };
+            match &*v {
+                Object::String(s) => keep(&mut vals, s.to_text(), budget)?,
+                Object::Name(n) => keep(&mut vals, pdfcraft_forms::name_text(n), budget)?,
                 Object::Array(a) => {
                     budget.spend(a.len(), 0)?;
-                    a.iter().filter_map(|x| fdf.resolve(x).as_string().map(|s| s.to_text())).collect()
+                    for x in a {
+                        if let Some(s) = fdf.resolve(x).as_string() {
+                            keep(&mut vals, s.to_text(), budget)?;
+                        }
+                    }
                 }
-                _ => Vec::new(),
-            };
-            budget.spend(vals.len(), vals.iter().map(String::len).fold(0, usize::saturating_add))?;
+                _ => {}
+            }
             out.push((full.clone(), vals));
         }
         if let Some(kids) = d.get(b"Kids").map(|k| fdf.resolve(k))

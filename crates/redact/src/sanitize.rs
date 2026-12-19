@@ -8,7 +8,7 @@ use pdfcraft_content::Matrix;
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
 use crate::interp::{Mode, Scope, process};
-use crate::{RedactError, Report, annots_of, listed_annotations, page_streams, page_streams_within};
+use crate::{RedactError, Report, annots_of, listed_annotations, page_streams_within};
 
 /// The categories of Acrobat's Remove Hidden Information panel that PdfCraft handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -320,6 +320,33 @@ fn strip_owned(o: &mut Object, role: Held, keys: &[&[u8]], depth: usize) {
 
 /// A comment as the comments list sees it, less file attachments (removed with Attachments) and
 /// redaction marks.
+/// The form-field dictionaries under `/AcroForm /Fields` (through `/Kids`), each once. A field's
+/// own `/A` acts when its widgets are used, so action removal must reach it as well as the
+/// widgets the pages list.
+fn field_dicts(doc: &Document) -> Vec<ObjRef> {
+    let Some((_, cat)) = catalog(doc) else { return Vec::new() };
+    let refs = |o: Option<&Object>| -> Vec<ObjRef> {
+        o.map(|f| doc.resolve(f)).and_then(|f| f.as_array().map(|a| a.iter().filter_map(Object::as_ref).collect())).unwrap_or_default()
+    };
+    let mut todo = refs(sub(doc, &cat, b"AcroForm").as_ref().and_then(|af| af.get(b"Fields")));
+    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::new();
+    while let Some(r) = todo.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        fields.push(r);
+        todo.extend(refs(doc.get(r).as_dict().and_then(|d| d.get(b"Kids"))));
+    }
+    fields
+}
+
+/// Whether an annotation or field dictionary holds a primary action (`/A`) that only action
+/// removal takes out: links go whole, and one with `/AA` is counted through it.
+fn primary_action_only(d: &Dict) -> bool {
+    d.contains(b"A") && !d.contains(b"AA") && d.name(b"Subtype") != Some(b"Link")
+}
+
 fn is_comment(subtype: &[u8]) -> bool {
     !matches!(subtype, b"FileAttachment" | b"Redact") && pdfcraft_annot::is_comment_subtype(&String::from_utf8_lossy(subtype))
 }
@@ -334,36 +361,44 @@ fn hidden_layers(doc: &Document) -> Vec<ObjRef> {
     let list = |k: &[u8]| -> Vec<ObjRef> {
         d.get(k).and_then(|g| doc.resolve(g).as_array().map(|a| a.iter().filter_map(Object::as_ref).collect())).unwrap_or_default()
     };
-    let (on, off) = (list(b"ON"), list(b"OFF"));
-    if d.name(b"BaseState") == Some(b"OFF") {
-        all.into_iter().filter(|g| !on.contains(g)).collect()
-    } else {
-        off.into_iter().filter(|g| all.contains(g)).collect()
-    }
+    // sets: the lists are the document's, and a filter over every group would scan them each time
+    let (on, off): (std::collections::HashSet<ObjRef>, std::collections::HashSet<ObjRef>) =
+        (list(b"ON").into_iter().collect(), list(b"OFF").into_iter().collect());
+    // The default state is /BaseState, then /ON turns groups on and /OFF turns them off, so a
+    // group both lists name ends up off (§8.11.4.3, Table 101) — the viewer reads it the same way.
+    let base_off = d.get(b"BaseState").map(|b| crate::resolve_chain(doc, b)).is_some_and(|b| b.as_name() == Some(b"OFF".as_slice()));
+    all.into_iter().filter(|g| off.contains(g) || (base_off && !on.contains(g))).collect()
 }
 
-/// Glyphs of hidden text, or content of hidden layers, on every page (`write` = remove them).
-fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Result<(usize, std::collections::HashSet<ObjRef>), RedactError> {
+/// Hidden text glyphs, and hidden layer blocks, on every page (`write` = remove them), with the
+/// off groups that content still references (their default state must survive).
+fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Result<(usize, usize, std::collections::HashSet<ObjRef>), RedactError> {
     let off = if layers { hidden_layers(doc) } else { Vec::new() };
     if !text && !layers {
-        return Ok((0, std::collections::HashSet::new()));
+        return Ok((0, 0, std::collections::HashSet::new()));
     }
-    let mut total = 0;
+    let (mut text_total, mut layers_total) = (0, 0);
     let mut retained_off_layers = std::collections::HashSet::new();
     // The original image and form XObjects the rewrite drops or replaces, on any page.
     let mut doomed = Vec::new();
+    // The content streams the rewrite replaces, on any page: nothing may keep one reachable.
+    let mut replaced_content = std::collections::HashSet::new();
     let mut retired_properties = Vec::new();
-    let n = pdfcraft_model::pages(doc).len();
+    // The page tree is read once, and again only after a page's rewrite (pinning its inherited
+    // resources can change its ancestors), not once per page: a scan of many pages stays linear.
+    let mut pages = pdfcraft_model::pages(doc);
+    let n = pages.len();
     for pi in 0..n {
-        let page = pdfcraft_model::pages(doc).swap_remove(pi);
+        let Some(page) = pages.get(pi).cloned() else { break };
         let mut budget = pdfcraft_cos::DecodeBudget::page();
-        let Ok((list, data)) = page_streams_within(doc, &page.dict, pi, &mut budget) else {
+        let Ok((list, mut data)) = page_streams_within(doc, &page.dict, pi, &mut budget) else {
             if write {
                 return Err(RedactError::Unreadable(pi + 1));
             }
             // Content that can't be read may hide anything: count it so the removal runs and
             // refuses the page, instead of a zero count skipping it.
-            total += 1;
+            text_total += 1;
+            layers_total += 1;
             continue;
         };
         let resources = page.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
@@ -381,21 +416,40 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
         if let Some(error) = out.error {
             return Err(error.into());
         }
+        // Vertical text is laid out horizontally here, so whether it lies off the page can't be
+        // told: removal refuses the page, and a scan counts it so that removal runs and refuses.
+        if out.vertical && write {
+            return Err(RedactError::VerticalText(pi + 1));
+        }
         let blocks = scope.layer_blocks;
         let glyphs = scope.report.glyphs;
         let retained_for_page = std::mem::take(&mut scope.retained_off_layers);
         drop(scope);
-        total += out.residue + blocks + glyphs;
+        // Hidden text is what shows nothing (or shows outside the page); hidden layers are
+        // removed block by block. Vertical text the pass cannot place is counted with the text,
+        // so a scan makes removal run and refuse.
+        text_total += out.residue + glyphs + usize::from(out.vertical);
+        layers_total += blocks;
         retained_off_layers.extend(retained_for_page);
         if !write {
             continue;
         }
         doomed.extend_from_slice(&out.doomed);
         retired_properties.extend(out.retired_properties);
+        // The rewritten content of each stream (never re-decoded: it was just written) and the
+        // old streams it replaces, swept like a replaced form's so nothing keeps their bytes
+        // reachable in the saved file. The old content is joined once here, before the unchanged
+        // streams' bytes move into `new_content`.
+        let old_content = pdfcraft_content::Pieces::join(&data);
+        let mut new_content: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+        let mut replaced_streams: Vec<(ObjRef, ObjRef)> = Vec::new();
         let mut new_list = list.clone();
         let mut changed = false;
         for (i, new) in out.streams.into_iter().enumerate() {
-            let Some(bytes) = new else { continue };
+            let Some(bytes) = new else {
+                new_content.push(std::mem::take(&mut data[i]));
+                continue;
+            };
             let mut dict = match &*doc.resolve(&list[i]) {
                 Object::Stream(s) => s.dict.clone(),
                 _ => Dict::new(),
@@ -403,69 +457,97 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
             dict.remove(b"Length");
             // The source text of an added item (Edit ▸ Add content) would keep what was removed.
             dict.remove(b"PCAdded");
-            new_list[i] = Object::Ref(doc.add(Object::Stream(pdfcraft_cos::Stream::flate(dict, &bytes))));
+            let replacement = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(dict, &bytes)));
+            if let Some(original) = list[i].as_ref() {
+                doomed.push(original);
+                replaced_content.insert(original);
+                replaced_streams.push((original, replacement));
+            }
+            new_list[i] = Object::Ref(replacement);
+            new_content.push(bytes);
             changed = true;
         }
         if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
             // Pin inherited resources before replacing them. When no page still inherits the
             // original holder, retiring it also retires descriptions no longer used anywhere.
             crate::localize_resources(doc, &[pi])?;
-            let mut cleaned_page = page.dict.clone();
-            cleaned_page.set(b"Contents".to_vec(), Object::Array(new_list.clone()));
-            let (_, page_content) = page_streams(doc, &cleaned_page, pi)?;
             let mut res = resources.clone();
             if !out.xobjects.is_empty() || !out.replaced.is_empty() {
                 let mut xo = res.get(b"XObject").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
                 // A full save keeps whatever is still referenced: unlink the originals this page no
                 // longer draws so the removed form or image bytes cannot survive in the saved file.
-                crate::interp::prune(&mut xo, &out.replaced, &page_content);
+                crate::interp::prune(&mut xo, &out.replaced, &new_content);
                 for (n, r) in &out.xobjects {
                     xo.set(n.clone(), Object::Ref(*r));
                 }
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
-            retired_properties.extend(crate::interp::prune_properties(doc, &mut res, &page_content)?);
-            crate::type3::prune_type3_from_resources(doc, &mut res, &page_content)?;
+            retired_properties.extend(crate::interp::prune_properties(doc, &mut res, &new_content)?);
+            crate::type3::prune_type3_from_resources(doc, &mut res, &new_content)?;
             doc.update_dict(page.obj, |d| {
                 d.set(b"Contents".to_vec(), Object::Array(new_list));
                 d.set(b"Resources".to_vec(), Object::Dict(res));
             })?;
-            // Tags must not describe or point at what the page no longer shows.
-            let (changed_ids, empty_ids) = crate::tags::touched(
-                doc,
-                &resources,
-                pdfcraft_content::Pieces::join(&data).data(),
-                pdfcraft_content::Pieces::join(&page_content).data(),
-            );
-            crate::tags::clean(doc, page.obj, None, &changed_ids, &empty_ids)?;
+            // Tags must not describe or point at what the page no longer shows, and their
+            // marked-content references follow the rewritten streams.
+            let (changed_ids, empty_ids) =
+                crate::tags::touched(doc, &resources, old_content.data(), pdfcraft_content::Pieces::join(&new_content).data());
+            crate::tags::clean(doc, page.obj, crate::tags::Streams::Page(&replaced_streams), &changed_ids, &empty_ids)?;
+            pages = pdfcraft_model::pages(doc);
         }
         for (old, new, changed, empty) in out.tag_changes {
-            crate::tags::clean(doc, page.obj, Some((old, new)), &changed, &empty)?;
+            crate::tags::clean(doc, page.obj, crate::tags::Streams::Form(old, new), &changed, &empty)?;
         }
     }
     // What a page no longer draws must not stay reachable through an inherited or shared
-    // /Resources either.
+    // /Resources either, and nothing may name a rewritten content stream without drawing it.
     // Only a removal rewrites the document; a count on a clone has nothing to unlink, and a
     // cleanup error there would be mistaken for "nothing to remove".
     if write {
         crate::interp::unlink_doomed(doc, &doomed, &retired_properties)?;
+        crate::interp::check_replaced_unreachable(doc, &replaced_content)?;
     }
-    Ok((total, retained_off_layers))
+    Ok((text_total, layers_total, retained_off_layers))
 }
 
 /// How many items each category would remove (categories with nothing are included as 0).
 pub fn scan(doc: &Document) -> Vec<(Hidden, usize)> {
+    let mut counts = counts_except_content(doc);
+    // One interpretation of the pages counts hidden text and hidden layers together: what they
+    // remove is disjoint (invisible glyphs versus off-layer blocks).
+    let mut doc2 = doc.clone();
+    if let Ok((text, layers, _)) = content_pass(&mut doc2, true, true, false) {
+        for (h, n) in &mut counts {
+            match h {
+                Hidden::HiddenText => *n = text,
+                Hidden::HiddenLayers => *n += layers,
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
+/// What the scan found for one category.
+fn count(counts: &[(Hidden, usize)], h: Hidden) -> usize {
+    counts.iter().find(|c| c.0 == h).map_or(0, |c| c.1)
+}
+
+/// [`scan`] without interpreting the pages: every category but HiddenText and HiddenLayers,
+/// which the one removal pass counts as it removes them (a counting pass of its own would run
+/// the whole interpretation twice).
+fn counts_except_content(doc: &Document) -> Vec<(Hidden, usize)> {
     let cat = catalog(doc).map(|c| c.1).unwrap_or_default();
     let pages = pdfcraft_model::pages(doc);
     let annots: Vec<Dict> = pages.iter().flat_map(|p| annots_of(doc, &p.dict)).filter_map(|a| doc.resolve(&a).as_dict().cloned()).collect();
     let count_sub = |s: &[u8]| annots.iter().filter(|a| a.name(b"Subtype") == Some(s)).count();
+    let listed = listed_annotations(doc);
     let names = sub(doc, &cat, b"Names").unwrap_or_default();
     let owned_keys: Vec<&[u8]> = OWNED.iter().map(|o| o.1).collect();
     // A graph nested too deeply to walk counts as holding everything, so the removal runs and
     // refuses it.
     let held = owners(doc, &owned_keys).map_or_else(|_| vec![1; OWNED.len()], |o| o.0);
     let owned = |h: Hidden| OWNED.iter().position(|o| o.0 == h).and_then(|i| held.get(i)).copied().unwrap_or(0);
-    let mut doc2 = doc.clone();
     HIDDEN
         .into_iter()
         .map(|h| {
@@ -490,17 +572,19 @@ pub fn scan(doc: &Document) -> Vec<(Hidden, usize)> {
                         0
                     }
                 }
-                Hidden::HiddenText => content_pass(&mut doc2, true, false, false).map(|(n, _)| n).unwrap_or(0),
-                Hidden::HiddenLayers => {
-                    let off = hidden_layers(doc).len();
-                    off + content_pass(&mut doc2, false, true, false).map(|(n, _)| n).unwrap_or(0)
-                }
+                Hidden::HiddenText => 0,
+                Hidden::HiddenLayers => hidden_layers(doc).len(),
                 Hidden::Bookmarks => sub(doc, &cat, b"Outlines").map_or(0, |o| outline_len(doc, o.get(b"First"), 0)),
                 Hidden::LinksActionsScripts => {
                     count_sub(b"Link")
                         + usize::from(cat.get(b"OpenAction").is_some_and(|a| doc.resolve(a).as_dict().is_some()))
                         + owned(Hidden::LinksActionsScripts)
-                        + annots.iter().filter(|a| !a.contains(b"AA") && a.name(b"Subtype") == Some(b"Widget") && a.contains(b"A")).count()
+                        + annots.iter().filter(|a| primary_action_only(a)).count()
+                        // fields no page lists (a listed widget is counted with the annotations above)
+                        + field_dicts(doc)
+                            .into_iter()
+                            .filter(|r| !listed.contains(r) && doc.get(*r).as_dict().is_some_and(primary_action_only))
+                            .count()
                         + sub(doc, &names, b"JavaScript").map_or(0, |t| name_tree_len(doc, &t))
                 }
                 Hidden::PrivateData => owned(Hidden::PrivateData),
@@ -508,6 +592,22 @@ pub fn scan(doc: &Document) -> Vec<(Hidden, usize)> {
             (h, n)
         })
         .collect()
+}
+
+/// Fields without appearances get one first, so their values stay visible; then every page is
+/// flattened and the form goes with them (Remove Hidden Information takes the fields).
+fn flatten_fields_for_removal(doc: &mut Document, root: ObjRef) -> Result<(), RedactError> {
+    for f in pdfcraft_forms::fields(doc) {
+        if f.widgets.iter().any(|w| !doc.get(w.obj).as_dict().is_some_and(|d| d.contains(b"AP"))) {
+            pdfcraft_forms::redraw_field(doc, &f.name)?;
+        }
+    }
+    let n = pdfcraft_model::pages(doc).len();
+    pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), false, true)?;
+    doc.update_dict(root, |d| {
+        d.remove(b"AcroForm");
+    })?;
+    Ok(())
 }
 
 /// Remove the chosen categories. Returns what was removed per category.
@@ -518,33 +618,31 @@ pub fn scan(doc: &Document) -> Vec<(Hidden, usize)> {
 /// sensitive content still present. Call this on a working clone and replace the original only
 /// on success. On any error, discard the working clone; do not save or reuse it.
 pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden, usize)>, RedactError> {
-    let counts = scan(doc);
-    let count = |h: Hidden| counts.iter().find(|c| c.0 == h).map_or(0, |c| c.1);
+    let mut counts = counts_except_content(doc);
     let (root, _) = catalog(doc).ok_or(RedactError::NothingToApply)?;
     let mut done = Vec::new();
     // Every annotation the pages list now: whatever is no longer listed at the end (flattened
     // widgets included) leaves the structure tree too.
     let listed_before = listed_annotations(doc);
     let has_acroform = doc.get(root).as_dict().is_some_and(|d| d.contains(b"AcroForm"));
-    let fields = which.contains(&Hidden::FormFields) && (count(Hidden::FormFields) > 0 || has_acroform);
+    let fields = which.contains(&Hidden::FormFields) && (count(&counts, Hidden::FormFields) > 0 || has_acroform);
     if fields {
-        // Fields without appearances get one first, so their values stay visible.
-        for f in pdfcraft_forms::fields(doc) {
-            if f.widgets.iter().any(|w| !doc.get(w.obj).as_dict().is_some_and(|d| d.contains(b"AP"))) {
-                pdfcraft_forms::redraw_field(doc, &f.name)?;
-            }
-        }
-        let n = pdfcraft_model::pages(doc).len();
-        pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), false, true)?;
-        doc.update_dict(root, |d| {
-            d.remove(b"AcroForm");
-        })?;
+        flatten_fields_for_removal(doc, root)?;
     }
     // Content next (it needs the layers still in place). Flattened appearances are page content
-    // by now, so hidden text or layers inside them are removed with the rest.
+    // by now, so hidden text or layers inside them are removed with the rest. One pass removes
+    // and counts: a counting pass of its own would interpret every page twice.
     let (text, layers) = (which.contains(&Hidden::HiddenText), which.contains(&Hidden::HiddenLayers));
-    let retained_off_layers = if (text && (fields || count(Hidden::HiddenText) > 0)) || (layers && (fields || count(Hidden::HiddenLayers) > 0)) {
-        content_pass(doc, text, layers, true)?.1
+    let retained_off_layers = if text || layers {
+        let (hidden_text, layers_removed, retained) = content_pass(doc, text, layers, true)?;
+        for (h, n) in &mut counts {
+            match h {
+                Hidden::HiddenText => *n = hidden_text,
+                Hidden::HiddenLayers => *n += layers_removed,
+                _ => {}
+            }
+        }
+        retained
     } else {
         std::collections::HashSet::new()
     };
@@ -570,9 +668,18 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
         let mut kept = Vec::new();
         for a in list {
             let Some(r) = a.as_ref() else {
-                if !doc.resolve(&a).as_dict().is_some_and(drop_annot) {
-                    kept.push(a);
+                let mut a = a;
+                if doc.resolve(&a).as_dict().is_some_and(drop_annot) {
+                    continue;
                 }
+                // a direct annotation holds its own actions: removed from the entry kept in the array
+                if which.contains(&Hidden::LinksActionsScripts)
+                    && let Object::Dict(d) = &mut a
+                {
+                    d.remove(b"AA");
+                    d.remove(b"A");
+                }
+                kept.push(a);
                 continue;
             };
             let d = doc.get(r).as_dict().cloned().unwrap_or_default();
@@ -580,7 +687,8 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
             if removed.contains(&r) || (d.name(b"Subtype") == Some(b"Popup") && parent_gone) {
                 continue;
             }
-            if which.contains(&Hidden::LinksActionsScripts) && (d.contains(b"AA") || (d.name(b"Subtype") == Some(b"Widget") && d.contains(b"A"))) {
+            // Any annotation's `/A` is an action (a Screen's as much as a widget's).
+            if which.contains(&Hidden::LinksActionsScripts) && (d.contains(b"AA") || d.contains(b"A")) {
                 doc.update_dict(r, |d| {
                     d.remove(b"AA");
                     d.remove(b"A");
@@ -625,6 +733,13 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
                 if cat.get(b"OpenAction").is_some_and(|a| doc.resolve(a).as_dict().is_some()) {
                     cat.remove(b"OpenAction");
                 }
+                for r in field_dicts(doc) {
+                    if doc.get(r).as_dict().is_some_and(|d| d.contains(b"A")) {
+                        doc.update_dict(r, |d| {
+                            d.remove(b"A");
+                        })?;
+                    }
+                }
                 if let Some(n) = names.as_mut() {
                     n.remove(b"JavaScript");
                 }
@@ -652,7 +767,7 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
             }
             _ => {}
         }
-        let n = if h == Hidden::FormFields && fields { count(h).max(1) } else { count(h) };
+        let n = if h == Hidden::FormFields && fields { count(&counts, h).max(1) } else { count(&counts, h) };
         if n > 0 {
             done.push((h, n));
         }

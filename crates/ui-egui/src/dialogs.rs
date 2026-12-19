@@ -827,8 +827,11 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                 row(ui, "PDF version", i.pdf_version.clone());
                 path_row(ui, "Location", doc.path.clone().unwrap_or_default());
                 row(ui, "File size", format!("{} ({})", human_size(i.file_size), crate::panels::byte_count(i.file_size)));
-                let p = &i.pages[0];
-                row(ui, "Page size", units.size(f64::from(p.width), f64::from(p.height)));
+                // The file's own page tree is untrusted: a document that lists no page
+                // shows the count alone rather than a first page that is not there.
+                if let Some(p) = i.pages.first() {
+                    row(ui, "Page size", units.size(f64::from(p.width), f64::from(p.height)));
+                }
                 row(ui, "Number of pages", i.pages.len().to_string());
                 row(ui, "Tagged PDF", yes(i.tagged));
                 row(ui, "Form fields", i.fields.len().to_string());
@@ -1473,7 +1476,7 @@ fn dialog_recovery(ui: &mut egui::Ui, app: &mut PdfCraftApp) -> bool {
         ui.label(egui::RichText::new(tl!("Recover unsaved documents?")).font(theme::semibold(18.0)));
     });
     ui.add_space(6.0);
-    ui.label(tl!("PdfCraft didn't shut down normally. These documents had changes that were autosaved:"));
+    ui.label(tl!("PDF Forge didn't shut down normally. These documents had changes that were autosaved:"));
     ui.add_space(8.0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     egui::Grid::new("recoverable").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -1571,9 +1574,9 @@ fn dialog_about(ui: &mut egui::Ui, req: &mut Pending) -> bool {
         2 => crate::credits::models_ui(ui),
         _ => {
             ui.horizontal(|ui| {
-                widgets::artcraft_mark(ui, 40.0);
+                widgets::pdf_forge_mark(ui, 40.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("PdfCraft").font(theme::semibold(20.0)));
+                    widgets::pdf_forge_logo(ui, 28.0);
                     ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pdfcraft_engine::build_info::version())]));
                 });
             });
@@ -1587,10 +1590,9 @@ fn dialog_about(ui: &mut egui::Ui, req: &mut Pending) -> bool {
                 .small(),
             );
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tl!("Part of")).color(t.text_muted));
-                widgets::artcraft_logo(ui, 16.0);
-            });
+            // The fork is PDF Forge (its mark and wordmark above); PdfCraft is what it
+            // was forked from, named in plain text.
+            ui.label(egui::RichText::new(tl!("Fork of PdfCraft")).color(t.text_muted));
             ui.add_space(6.0);
             if let Some(cmd) = widgets::community_links(ui) {
                 req.link_command = Some(cmd);
@@ -1834,10 +1836,7 @@ fn finish_actions(app: &mut PdfCraftApp, req: &mut Pending) {
 fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
     match req.redact_now.take() {
         Some(Dialog::RedactPages) => app.redact_pages(),
-        Some(Dialog::RedactSearch) => {
-            let n = app.redact_search();
-            app.redact_search.found = Some(n);
-        }
+        Some(Dialog::RedactSearch) => app.redact_search(),
         Some(Dialog::RemoveHidden) => {
             let which: Vec<pdfcraft_engine::Hidden> = app.hidden_draft.found.iter().filter(|f| f.2 && f.1 > 0).map(|f| f.0).collect();
             let n: usize = app.hidden_draft.found.iter().filter(|f| f.2).map(|f| f.1).sum();

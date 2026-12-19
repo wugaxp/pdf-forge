@@ -121,7 +121,7 @@ fn encrypt_dictionary_entries_read_the_same_by_reference() {
         d.set(key.as_bytes().to_vec(), value.clone());
     }
     let mut doc = Document::new_empty();
-    let direct = crate::security::encrypt_dict(&doc, &d);
+    let direct = crate::security::encrypt_dict(&doc, &d).unwrap();
     assert_eq!((direct.stm_f.as_slice(), direct.str_f.as_slice(), direct.ef_f.as_slice()), (&b"StdCF"[..], &b"Other"[..], &b"StdCF"[..]));
     assert_eq!(direct.length_bits, 40, "the filter's own length, in bytes");
     assert!(!direct.encrypt_metadata);
@@ -130,7 +130,7 @@ fn encrypt_dictionary_entries_read_the_same_by_reference() {
         let mut one = d.clone();
         let r = doc.add(value.clone());
         one.set(key.as_bytes().to_vec(), Object::Ref(r));
-        assert_eq!(crate::security::encrypt_dict(&doc, &one), direct, "/{key}");
+        assert_eq!(crate::security::encrypt_dict(&doc, &one).unwrap(), direct, "/{key}");
     }
     for key in ["CFM", "Length"] {
         let mut by_reference = filter.clone();
@@ -138,7 +138,7 @@ fn encrypt_dictionary_entries_read_the_same_by_reference() {
         by_reference.set(key.as_bytes().to_vec(), Object::Ref(r));
         let mut one = d.clone();
         one.set(b"CF".to_vec(), cf(by_reference));
-        assert_eq!(crate::security::encrypt_dict(&doc, &one), direct, "/{key} in the filter");
+        assert_eq!(crate::security::encrypt_dict(&doc, &one).unwrap(), direct, "/{key} in the filter");
     }
 }
 
@@ -1058,6 +1058,26 @@ fn exhausted_size_and_high_edits_allocate_without_overwriting_objects() {
     assert_eq!(doc.add(Object::Null), ObjRef::new(u32::MAX - 1, 0));
     assert_eq!(doc.add(Object::Null), ObjRef::new(3, 0));
     assert_eq!(doc.add(Object::Null), ObjRef::new(4, 0));
+}
+
+/// Free-number probing is capped: a run of occupied numbers longer than
+/// [`MAX_ALLOC_PROBES`] fails the allocation instead of circling the number space
+/// forever, the document records the failure, and saves refuse it (nothing was added,
+/// and no reference may point at the free-list head).
+#[test]
+fn allocation_gives_up_after_a_bounded_probe_and_saves_refuse_the_document() {
+    let mut doc = Document::new_empty();
+    // Freed numbers stay occupied for allocation (they hold a generation) without moving
+    // the high-water mark, so a run of them starting at it forces the longest probe.
+    for i in 0..MAX_ALLOC_PROBES + 2 {
+        doc.free(ObjRef::new(3 + i, 0));
+    }
+    assert_eq!(doc.add(Object::Int(1)), ObjRef::new(0, 0), "the free-list head stands in for a reference that points nowhere");
+    assert!(doc.allocation_error().is_some());
+    assert!(crate::write_full(&doc, &crate::SaveOptions::default()).is_err(), "{:?}", doc.allocation_error());
+    assert!(crate::write_incremental(&doc, &crate::SaveOptions::default()).is_err());
+    // Nothing was added: the overlay holds no new object.
+    assert_eq!(*doc.get(ObjRef::new(0, 0)), Object::Null);
 }
 
 #[test]

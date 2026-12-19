@@ -113,18 +113,18 @@ pub fn export_data(doc: &Document, format: Format) -> String {
         }
         Format::Csv => {
             // A formula-like cell gets a leading `'`, as in `merge_csv`; import takes it off again.
-            let q = |s: &str| {
-                let s = if csv_guarded(s) { format!("'{s}") } else { s.to_string() };
-                if s.contains([',', '"', '\n', '\r', '\t']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
-            };
             format!(
                 "{}\n{}\n",
-                fields.iter().map(|f| q(&f.0)).collect::<Vec<_>>().join(","),
-                fields.iter().map(|f| q(&f.1)).collect::<Vec<_>>().join(",")
+                fields.iter().map(|f| csv_cell(&f.0)).collect::<Vec<_>>().join(","),
+                fields.iter().map(|f| csv_cell(&f.1)).collect::<Vec<_>>().join(",")
             )
         }
         _ => {
-            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            // A formula-like cell gets a leading `'`, as in CSV; `tab_delimited` takes it off.
+            let clean = |s: &str| {
+                let s = if csv_guarded(s) { format!("'{s}") } else { s.to_string() };
+                s.replace(['\t', '\n', '\r'], " ")
+            };
             format!(
                 "{}\n{}\n",
                 fields.iter().map(|f| clean(&f.0)).collect::<Vec<_>>().join("\t"),
@@ -171,7 +171,7 @@ pub fn data_values(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>, DataError
     }
     let mut values = Vec::new();
     if let Some(fields) = root.children().find(|c| c.has_tag_name("fields")) {
-        walk_xfdf(fields, "", &mut values, 0)?;
+        walk_xfdf(fields, "", &mut values, 0, &mut 0)?;
     }
     Ok(values)
 }
@@ -183,10 +183,12 @@ pub fn data_values(bytes: &[u8]) -> Result<Vec<(String, Vec<String>)>, DataError
 /// that starts with `=`, `+`, `-` or `@` (after any leading whitespace) as a formula. Such a cell
 /// is written with a leading `'`, which keeps it text; a plain number such as `-12.5` is not.
 pub fn merge_csv(files: &[Vec<(String, Vec<String>)>]) -> String {
+    // Indexed, not searched: files with many distinct names made each lookup a scan of all of them.
     let mut columns: Vec<&str> = Vec::new();
+    let mut known: HashSet<&str> = HashSet::new();
     for f in files {
         for (k, _) in f {
-            if !columns.contains(&k.as_str()) {
+            if known.insert(k.as_str()) {
                 columns.push(k);
             }
         }
@@ -199,7 +201,12 @@ pub fn merge_csv(files: &[Vec<(String, Vec<String>)>]) -> String {
     let mut out = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(",");
     out.push('\n');
     for f in files {
-        let row: Vec<String> = columns.iter().map(|c| f.iter().find(|(k, _)| k == c).map_or(String::new(), |(_, v)| q(&v.join(", ")))).collect();
+        // The first value of a name repeated in one file wins, as the scan it replaces found it.
+        let mut by_name: HashMap<&str, &Vec<String>> = HashMap::new();
+        for (k, v) in f {
+            by_name.entry(k.as_str()).or_insert(v);
+        }
+        let row: Vec<String> = columns.iter().map(|c| by_name.get(c).map_or(String::new(), |v| q(&v.join(", ")))).collect();
         out.push_str(&row.join(","));
         out.push('\n');
     }
@@ -230,6 +237,13 @@ fn csv_text(cell: String) -> String {
         Some(rest) if csv_guarded(rest) => rest.to_string(),
         _ => cell,
     }
+}
+
+/// A CSV cell as Export Data writes it: the leading `'` marker (see [`csv_guarded`]), then the
+/// quoting a spreadsheet's parser needs.
+fn csv_cell(s: &str) -> String {
+    let s = if csv_guarded(s) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r', '\t']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
 }
 
 // Inspect the first logical record: tabs within quoted CSV cells are data. A quote
@@ -326,7 +340,7 @@ fn import_table(doc: &mut Document, text: &str) -> Result<Report, DataError> {
 fn tab_delimited(t: &str) -> Result<Vec<(String, Vec<String>)>, DataError> {
     let mut lines = t.lines();
     let (Some(head), Some(row)) = (lines.next(), lines.next()) else { return Err(DataError::UnknownFormat) };
-    Ok(head.split('\t').map(str::to_string).zip(row.split('\t')).map(|(k, v)| (k, vec![v.to_string()])).collect())
+    Ok(head.split('\t').map(|k| csv_text(k.to_string())).zip(row.split('\t')).map(|(k, v)| (k, vec![csv_text(v.to_string())])).collect())
 }
 
 /// Import comments and/or field values from XFDF, FDF, XML, CSV or tab-delimited text

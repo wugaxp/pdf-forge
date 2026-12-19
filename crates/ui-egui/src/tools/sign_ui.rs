@@ -192,7 +192,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, free: bool, view: &mut DocView
             if r.width() >= 8.0 && r.height() >= 8.0 {
                 let user = |q: Pos2| {
                     let (vx, vy) = xf.screen_to_view(q);
-                    info.pages[page].view_to_user(vx, vy)
+                    info.pages.get(page).map_or([vx, vy], |pg| pg.view_to_user(vx, vy))
                 };
                 let (a, b) = (user(r.left_top()), user(r.right_bottom()));
                 let rect = [a[0].min(b[0]) as f64, a[1].min(b[1]) as f64, a[0].max(b[0]) as f64, a[1].max(b[1]) as f64];

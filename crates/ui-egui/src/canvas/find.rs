@@ -1,4 +1,9 @@
-use super::{Align2, Color32, CornerRadius, DocView, Range, Rect, Stroke, Tokens, icons, theme, vec2, widgets};
+use super::{Align2, Color32, CornerRadius, DocView, HashSet, Range, Rect, Stroke, Tokens, icons, theme, vec2, widgets};
+
+/// At most this many matches a search keeps. A broad query ("a", a common word) can match every
+/// glyph of a large document; the list is drawn from every frame and pins matched pages' text,
+/// so it is capped and the cap is reported ([`Find::truncated`]) instead of growing without end.
+pub const MAX_FIND_MATCHES: usize = 10_000;
 
 /// The find bar (⌘F): query, matches across the document, current match.
 #[derive(Default)]
@@ -26,6 +31,17 @@ pub struct Find {
     pub whole_words: bool,
     /// Shown in the Search panel (Advanced Search) instead of the find bar.
     pub in_panel: bool,
+    /// Pages already searched for this query: read and matched, or known to have no readable
+    /// text. Their text may be let go after scanning (the text cache is bounded), and must not
+    /// be extracted again just because the find bar still holds the query. It is also how far
+    /// the search has got: the cache shrinks again while the search runs.
+    pub scanned: HashSet<usize>,
+    /// A current match that should survive a document-wide text invalidation, until the search
+    /// has re-read enough pages to resolve it again.
+    pub restore: Option<(usize, Range<usize>)>,
+    /// The search found more than [`MAX_FIND_MATCHES`] matches: these are the first of them in
+    /// document order, and the counts say so.
+    pub truncated: bool,
 }
 
 /// What a text layer arriving after a search began may do with the automatic choice.
@@ -71,6 +87,57 @@ impl Find {
         self.auto_page = None;
         self.follow_ended = true;
     }
+
+    /// The selection after a page's matches were replaced (its text was read again) or dropped
+    /// (its extraction failed). An automatic choice follows the page the search started from; a
+    /// remembered match keeps the reader's place until its own page is read again; otherwise the
+    /// reader's choice keeps its identity. Only an arriving text layer may reveal the automatic
+    /// choice (`reveal`); a failure leaves the view exactly where it is. The return is the page
+    /// to reveal, `None` for none.
+    pub(super) fn reselect(
+        &mut self,
+        page_count: usize,
+        viewed: usize,
+        previous: Option<(usize, Range<usize>)>,
+        follow: Follow,
+        reveal: bool,
+    ) -> Option<usize> {
+        if let Follow::Active(from) = follow {
+            // The anchor rules while the choice is automatic: there is no choice of the reader's
+            // to remember, and a failure never moves the view.
+            self.restore = None;
+            self.current = self.first_at_or_after(from);
+            if reveal {
+                let selected = self.current.and_then(|i| self.matches.get(i).cloned());
+                // Follow a changed automatic choice; the view is still where the last one left it.
+                if selected != previous
+                    && let Some((p, _)) = selected
+                {
+                    self.auto_page = Some(p);
+                    return Some(p);
+                }
+            }
+            return None;
+        }
+        if let Some((page, _)) = self.restore {
+            // The remembered match settles when its own page is read again (the replacement
+            // text is then final) or has left the document; once every page has been read again
+            // it settles too. Until then the selection keeps the reader's place.
+            let settled = page >= page_count || self.scanned.contains(&page) || self.scanned.len() >= page_count;
+            if !settled {
+                return None;
+            }
+            self.restore = None;
+        }
+        // A match the user picked keeps its identity, exactly as before automatic following.
+        // When it is gone (or none was picked), the first match at or after the viewed page is
+        // selected for the panel, but the view stays put: `Ended` and `Never` have no automatic
+        // choice to reveal, and a reader who moved before the first layer arrived must not be
+        // pulled back by that late match.
+        let preserved = previous.as_ref().and_then(|k| self.matches.iter().position(|m| m == k));
+        self.current = preserved.or_else(|| self.first_at_or_after(viewed));
+        None
+    }
 }
 
 impl DocView {
@@ -86,6 +153,9 @@ impl DocView {
         f.case_query = f.query.clone();
         f.matches.clear();
         f.current = None;
+        f.truncated = false;
+        f.scanned.clear();
+        f.restore = None;
         // Refining the query keeps the page the reader started searching from, even when an
         // automatic choice has already scrolled them to a match. Only a view the reader moved
         // themselves re-anchors the search on the page now shown.
@@ -103,10 +173,24 @@ impl DocView {
         pages.sort();
         for &p in &pages {
             if let Some(text) = self.texts.get(&p) {
-                f.matches.extend(text.find_opts(&f.case_query, f.case_sensitive, f.whole_words).into_iter().map(|r| (p, r)));
+                let mut found = text.find_opts(&f.case_query, f.case_sensitive, f.whole_words);
+                found.sort_by_key(|r| r.start);
+                for r in found {
+                    if f.matches.len() >= MAX_FIND_MATCHES {
+                        // The first matches in document order are the ones kept; the count
+                        // says there are more.
+                        f.truncated = true;
+                        break;
+                    }
+                    f.matches.push((p, r));
+                }
             }
         }
-        f.matches.sort_by_key(|(p, r)| (*p, r.start));
+        // Every page with text was searched, and every page known to have none counts as
+        // searched too: `scanned` is how far the search has got, and keeps the pages from being
+        // read again just because their text is let go later.
+        f.scanned.extend(self.texts.keys().copied());
+        f.scanned.extend(self.text_failed.iter().copied());
         // First match at or after the page the search started from.
         if let Some(i) = f.first_at_or_after(from)
             && let Some(&(p, _)) = f.matches.get(i)
@@ -118,37 +202,59 @@ impl DocView {
     }
 
     pub(super) fn refresh_find_page(&mut self, page: usize) {
+        let page_count = self.page_count;
         let (Some(f), Some(text)) = (self.find.as_mut(), self.texts.get(&page)) else { return };
+        // The page has been searched for this query (or read and found to have no text): it is
+        // progress, and must not be extracted again just because its text is let go later.
+        f.scanned.insert(page);
         if f.case_query.trim().is_empty() {
             return;
         }
-        let previous = f.current.and_then(|c| f.matches.get(c).cloned());
+        // A remembered match survives a document-wide text invalidation; until the re-read text
+        // resolves it again, the selection stays where the reader left it.
+        let previous = f.restore.clone().or_else(|| f.current.and_then(|c| f.matches.get(c).cloned()));
         // An automatic choice follows the page it was anchored on, so a page whose text
         // arrives late can still supply an earlier match. Once the reader has moved the view,
         // this arrival must not pull them back; the choice then becomes theirs to keep.
         let follow = f.follow_page(self.current);
         f.matches.retain(|(p, _)| *p != page);
-        f.matches.extend(text.find_opts(&f.case_query, f.case_sensitive, f.whole_words).into_iter().map(|r| (page, r)));
-        f.matches.sort_by_key(|(p, r)| (*p, r.start));
-        if let Follow::Active(from) = follow {
-            f.current = f.first_at_or_after(from);
-            let selected = f.current.and_then(|i| f.matches.get(i).cloned());
-            // Follow a changed automatic choice; the view is still where the last one left it.
-            if selected != previous
-                && let Some((p, _)) = selected
-            {
-                f.auto_page = Some(p);
-                self.flash_match(p);
-            }
-            return;
+        let mut page_matches: Vec<_> = text.find_opts(&f.case_query, f.case_sensitive, f.whole_words).into_iter().map(|r| (page, r)).collect();
+        page_matches.sort_by_key(|(_, r)| r.start);
+        if page_matches.len() > MAX_FIND_MATCHES {
+            // The first matches in document order are the ones kept; the count says there are more.
+            page_matches.truncate(MAX_FIND_MATCHES);
+            f.truncated = true;
         }
-        // A match the user picked keeps its identity, exactly as before automatic following.
-        // When it is gone (or none was picked), the first match at or after the viewed page is
-        // selected for the panel, but the view stays put: `Ended` and `Never` have no automatic
-        // choice to reveal, and a reader who moved before the first layer arrived must not be
-        // pulled back by that late match.
-        let preserved = previous.as_ref().and_then(|k| f.matches.iter().position(|m| m == k));
-        f.current = preserved.or_else(|| f.first_at_or_after(self.current));
+        // `matches` is ordered by (page, start); a page's new matches belong in one place.
+        let at = f.matches.partition_point(|(p, _)| *p < page);
+        f.matches.splice(at..at, page_matches);
+        if f.matches.len() > MAX_FIND_MATCHES {
+            // The first matches in document order stay; the count says there are more.
+            f.truncated = true;
+            f.matches.truncate(MAX_FIND_MATCHES);
+        }
+        if let Some(p) = f.reselect(page_count, self.current, previous, follow, true) {
+            self.flash_match(p);
+        }
+    }
+
+    /// `page`'s text is gone or changed: its matches are dropped, and the page is searched again
+    /// when its new text is read (or counted as searched when it has none). `current` follows the
+    /// match it pointed at, as long as that one is still listed.
+    pub(super) fn drop_find_page(&mut self, page: usize) {
+        let Some(f) = self.find.as_mut() else { return };
+        let previous_current = f.current;
+        let current_key = f.restore.clone().or_else(|| f.current.and_then(|c| f.matches.get(c).cloned()));
+        f.matches.retain(|(p, _)| *p != page);
+        if let Some(k) = current_key {
+            // Keep the user's index while the page's text is re-read. The identity is restored
+            // to its final position once the replacement text arrives.
+            f.restore = Some(k);
+            f.current = previous_current;
+        } else if !f.matches.is_empty() {
+            let cur = self.current;
+            f.current = Some(f.matches.iter().position(|(p, _)| *p >= cur).unwrap_or(0));
+        }
     }
 
     /// Go to match `i` (the Search panel's results).
@@ -213,7 +319,9 @@ pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, ui: &mut eg
     }
     let mut close = false;
     let mut step: Option<bool> = None;
-    let searched = view.texts.len() + view.text_failed.len();
+    // How far the search has got, from what it has scanned: the text cache is bounded and gives
+    // pages up again while the search goes on.
+    let searched = find.scanned.len();
     egui::Area::new(egui::Id::unique("find-bar"))
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)
@@ -254,7 +362,9 @@ pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, ui: &mut eg
                                 tl!("No matches").to_string()
                             }
                         } else {
-                            let more = if searched < pages { "+" } else { "" };
+                            // "+" while the search is still going and where it kept fewer matches
+                            // than it found: the count is what is listed, not all there is.
+                            let more = if searched < pages || find.truncated { "+" } else { "" };
                             crate::i18n::fmt(
                                 tl!("{c} of {n}{more}"),
                                 &[

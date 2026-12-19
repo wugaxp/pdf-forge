@@ -66,6 +66,8 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     let pcx = comments::PageCx { page: i, xf: &xf, ptr, info, tool, prefs, allowed, hidden: comments_hidden, redact_mark };
     let (lines, images) =
         if matches!(tool, QuickTool::AddText | QuickTool::EditText) && can_modify { edit_inventory(view, doc, i) } else { Default::default() };
+    // Shared handles above; the hit testing and painters below read them as slices.
+    let (lines, images) = (lines.as_slice(), images.as_slice());
     let field_tool = match tool {
         QuickTool::Field(f) => Some(f),
         _ => None,
@@ -87,8 +89,8 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
         prepare_allowed,
         added,
         doc_links,
-        lines: &lines,
-        images: &images,
+        lines,
+        images,
         clip: ui.clip_rect(),
     };
     if let Some(o) = ptr.pressed().filter(|o| xf.rect.contains(*o)) {
@@ -142,7 +144,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     let over_source = tool == QuickTool::AddText
         && (matches!(view.router.owner(i), Some(crate::page_router::Owner::Paragraph { .. }))
             || pointer.is_some_and(|p| {
-                !crate::content_ui::hits_added(&xf, info, i, added, p) && crate::edit_text_ui::over_paragraph(&xf, info, i, &lines, p)
+                !crate::content_ui::hits_added(&xf, info, i, added, p) && crate::edit_text_ui::over_paragraph(&xf, info, i, lines, p)
             }));
     let source_blocked = over_source && view.content.hold_blocked();
     if over_source && resp.clicked() && !source_blocked {
@@ -172,7 +174,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     let on_edit_text = (tool == QuickTool::EditText || over_source) && can_modify && {
         // Editable text takes precedence over background/overlapping artwork. Both
         // inventories are painted every frame, even when text owns the pointer.
-        let text_used = crate::edit_text_ui::page_input(cx, &lines, view, !others_own_pointer);
+        let text_used = crate::edit_text_ui::page_input(cx, lines, view, !others_own_pointer);
         let image_cx = crate::edit_text_ui::ImageCx {
             ui,
             resp,
@@ -182,7 +184,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
             info,
             allow_interaction: !others_own_pointer && (matches!(view.router.owner(i), Some(crate::page_router::Owner::Picture { .. })) || !text_used),
         };
-        let image_used = crate::edit_text_ui::image_input(&image_cx, &images, view);
+        let image_used = crate::edit_text_ui::image_input(&image_cx, images, view);
         !others_own_pointer && (text_used || image_used)
     };
     if tool == QuickTool::EditText {
@@ -191,7 +193,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
                 view.image_selection = None;
             }
         } else {
-            crate::content_ui::sync_image_selection(view, i, &images, added);
+            crate::content_ui::sync_image_selection(view, i, images, added);
         }
     }
     let (link_owner, link_context) = (link_of(press.owner()), link_of(context));
@@ -369,21 +371,25 @@ fn right_click(hits: &PageHits<'_>, under: &[crate::page_router::Hit], view: &mu
 }
 
 /// Edit text's paragraphs and pictures on page `i`, kept while the document is unchanged.
+/// Read once per page and shared with the painters and menus: this runs every frame the tool
+/// is out, and a page's whole inventory is far too much to copy to paint it.
 fn edit_inventory(
     view: &mut DocView,
     doc: &pdfcraft_engine::Document,
     i: usize,
-) -> (Vec<pdfcraft_engine::TextBlock>, Vec<pdfcraft_engine::PageImage>) {
+) -> (std::sync::Arc<Vec<pdfcraft_engine::TextBlock>>, std::sync::Arc<Vec<pdfcraft_engine::PageImage>>) {
     let generation = doc.edit_generation();
     let lines = match view.edit_lines.get(&i) {
         Some((g, l)) if *g == generation => l.clone(),
         _ => {
-            let l = doc.text_blocks(i);
+            let l = std::sync::Arc::new(doc.text_blocks(i));
             view.edit_lines.insert(i, (generation, l.clone()));
             l
         }
     };
-    let images = cached_edit_images(view, doc, i).to_vec();
+    // `cached_edit_images` parses the pictures once per generation; share what it cached.
+    cached_edit_images(view, doc, i);
+    let images = view.edit_images.get(&i).map(|(_, images)| images.clone()).unwrap_or_default();
     (lines, images)
 }
 
@@ -529,10 +535,12 @@ fn paint_text_marks(ui: &egui::Ui, view: &DocView, text: &PageText, page: usize,
     let painter = ui.painter();
     let to_screen = |g: [f32; 4]| xf.view_rect(g);
     if let Some(find) = &view.find {
-        for (index, (match_page, range)) in find.matches.iter().enumerate() {
-            if *match_page != page {
-                continue;
-            }
+        // `matches` is in document order, so one page's slice is walked: painting a page is
+        // proportional to that page's matches, whatever the document's total.
+        let first = find.matches.partition_point(|(match_page, _)| *match_page < page);
+        for (index, (_, range)) in
+            find.matches[first..].iter().take_while(|(match_page, _)| *match_page == page).enumerate().map(|(j, m)| (first + j, m))
+        {
             let fill = if find.current == Some(index) {
                 Color32::from_rgba_unmultiplied(255, 140, 0, 110)
             } else {

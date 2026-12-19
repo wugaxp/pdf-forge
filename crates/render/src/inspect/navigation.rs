@@ -3,7 +3,7 @@ use super::core::inspect;
 use super::core::spend;
 use super::model::{DestView, OutlineItem, PageInfo};
 use super::{
-    BTreeMap, Dictionary, HashMap, HashSet, Inspector, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK,
+    BTreeMap, Dictionary, Entry, HashMap, HashSet, Inspector, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK,
     MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, alpha, roman,
 };
 
@@ -13,6 +13,11 @@ pub(super) const OUTLINE_WINDOW: usize = 10_000;
 
 /// Deepest level `DocInfo::outline` nests (the top level is 0); deeper bookmarks are left out.
 pub(super) const OUTLINE_DEPTH: usize = 32;
+
+/// Named destinations are read for every panel refresh. Bound the map so a hostile name tree
+/// cannot allocate without limit.
+const MAX_NAMED_DESTINATIONS: usize = 100_000;
+const MAX_NAMED_DESTINATION_BYTES: usize = 16 << 20;
 
 impl<'a> Inspector<'a> {
     /// The destination `/OpenAction` opens at (ISO 32000-2 §7.7.2 Table 29): an explicit
@@ -72,33 +77,49 @@ impl<'a> Inspector<'a> {
         catalog.get(b"Dests").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(key).ok())
     }
 
-    /// A name tree's leaves keyed by their raw key bytes (first occurrence wins).
+    /// A name tree's leaves keyed by their raw key bytes (first occurrence wins), at most
+    /// [`MAX_NAMED_DESTINATIONS`] of them and [`MAX_NAMED_DESTINATION_BYTES`] of key bytes in
+    /// total (`bytes` counts what `out` holds): past either bound the walk stops. Every key
+    /// listed is also charged against `key_budget`, one allowance for the whole tree.
     pub(super) fn name_tree_raw(
         &self,
         node: &'a Dictionary,
         seen: &mut HashSet<*const Dictionary>,
         depth: u32,
         out: &mut HashMap<Vec<u8>, &'a Object>,
+        bytes: &mut usize,
+        key_budget: &mut usize,
     ) {
-        if depth > 32 || !seen.insert(node as *const _) {
+        if depth > 32 || !seen.insert(node as *const _) || out.len() >= MAX_NAMED_DESTINATIONS || *bytes >= MAX_NAMED_DESTINATION_BYTES {
             return;
         }
         if let Ok(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) {
             for pair in pairs.chunks(2) {
                 if let [k, v] = pair {
                     let key = match self.resolve(k) {
-                        Object::String(s, _) => s.clone(),
-                        Object::Name(n) => n.clone(),
+                        Object::String(s, _) => s,
+                        Object::Name(n) => n,
                         _ => continue,
                     };
-                    out.entry(key).or_insert(v);
+                    // Every key is hashed, so its bytes are spent from one allowance for the whole
+                    // tree (a key repeated by reference is charged each time); one past it is
+                    // not indexed. Only a first occurrence is copied.
+                    let Some(left) = key_budget.checked_sub(key.len()) else { continue };
+                    *key_budget = left;
+                    if out.len() >= MAX_NAMED_DESTINATIONS || (*bytes).saturating_add(key.len()) > MAX_NAMED_DESTINATION_BYTES {
+                        return;
+                    }
+                    if let Entry::Vacant(entry) = out.entry(key.clone()) {
+                        *bytes = (*bytes).saturating_add(entry.key().len());
+                        entry.insert(v);
+                    }
                 }
             }
         }
         if let Ok(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
             for k in kids {
                 if let Some(d) = self.dict(k) {
-                    self.name_tree_raw(d, seen, depth + 1, out);
+                    self.name_tree_raw(d, seen, depth + 1, out, bytes, key_budget);
                 }
             }
         }
@@ -222,7 +243,7 @@ impl<'a> Inspector<'a> {
                 None => {}
             }
             let open = d.get(b"Count").ok().and_then(|c| c.as_i64().ok()).is_some_and(|c| c > 0);
-            let title = self.text(d, b"Title").unwrap_or_default();
+            let title = self.field_text(d, b"Title").unwrap_or_default();
             let color = match d.get(b"C").map(|o| self.resolve(o)) {
                 Ok(Object::Array(c)) => outline_color(c.iter().map(|v| self.resolve(v).as_float().ok())),
                 _ => None,
@@ -549,5 +570,18 @@ mod open_dest_tests {
         // A shallow one is read.
         let shallow = ["<< /Kids [7 0 R] >>".to_string(), "<< /Kids [8 0 R] >>".into(), "<< /Names [(x) [4 0 R /Fit]] >>".into()];
         assert_eq!(open_dest("/OpenAction (x) /Names << /Dests 6 0 R >>", &shallow), Some((1, DestView::Fit)));
+    }
+
+    #[test]
+    fn a_key_repeated_by_reference_is_charged_each_time_against_the_name_tree_allowance() {
+        let big = format!("<{}>", "41".repeat(1 << 20));
+        let tree = |repeats: usize| {
+            let names = format!("{}(x) [4 0 R /Fit]", "7 0 R [4 0 R /Fit] ".repeat(repeats));
+            [format!("<< /Names [{names}] >>"), big.clone()]
+        };
+        let catalog = "/OpenAction (x) /Names << /Dests 6 0 R >>";
+        assert_eq!(open_dest(catalog, &tree(2)), Some((1, DestView::Fit)));
+        // 17 MiB of repeats of one reference spend the 16 MiB allowance before the real key.
+        assert_eq!(open_dest(catalog, &tree(17)), None);
     }
 }

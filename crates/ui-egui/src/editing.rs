@@ -107,9 +107,19 @@ fn form_edit_pages(
 ) -> (std::collections::BTreeSet<usize>, Vec<(String, usize)>) {
     let mut changed_pages = std::collections::BTreeSet::new();
     let mut unbaked = Vec::new();
+    // Each list by name, the first field of a name winning as a scan would: a form with many
+    // fields is compared in one pass each way, not one scan per field.
+    fn index(list: &[pdfcraft_engine::FormField]) -> std::collections::HashMap<&str, &pdfcraft_engine::FormField> {
+        let mut by_name = std::collections::HashMap::new();
+        for f in list {
+            by_name.entry(f.name.as_str()).or_insert(f);
+        }
+        by_name
+    }
+    let (old_by_name, new_by_name) = (index(before), index(after));
     for f in after {
         let pages = |field: &pdfcraft_engine::FormField| field.widgets.iter().filter_map(|w| w.page).collect::<Vec<_>>();
-        match before.iter().find(|old| old.name == f.name) {
+        match old_by_name.get(f.name.as_str()).copied() {
             Some(old) if old == f => {}
             Some(old) => {
                 changed_pages.extend(pages(f));
@@ -124,7 +134,7 @@ fn form_edit_pages(
             }
         }
     }
-    for old in before.iter().filter(|old| !after.iter().any(|f| f.name == old.name)) {
+    for old in before.iter().filter(|old| !new_by_name.contains_key(old.name.as_str())) {
         changed_pages.extend(old.widgets.iter().filter_map(|w| w.page));
     }
     (changed_pages, unbaked)
@@ -133,7 +143,14 @@ fn form_edit_pages(
 impl PdfCraftApp {
     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
     pub fn apply_edit(&mut self, edit: Edit) -> bool {
-        let Some((i, id)) = self.active_ids() else { return false };
+        let Some((_, id)) = self.active_ids() else { return false };
+        self.apply_edit_in(id, edit)
+    }
+
+    /// Apply an edit to document `id`, whose tab need not be the active one (a background job
+    /// marks up the document it ran on). Returns `true` on success; failures are shown.
+    pub fn apply_edit_in(&mut self, id: pdfcraft_engine::DocId, edit: Edit) -> bool {
+        let Some(i) = self.views.iter().position(|v| v.id == id) else { return false };
         let label = edit.label();
         let target_arrange_image = match &edit {
             Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Arrange(_) } => {

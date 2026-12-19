@@ -632,6 +632,22 @@ fn references(doc: &Document) -> Option<HashSet<ObjRef>> {
     doc.trailer().iter().all(|(_, v)| walk(v, 0, &mut found)).then_some(found)
 }
 
+/// What changing an annotation array from `was` to `now` amounts to, additions and removals judged
+/// together. Taking a widget (form field or signature) off a page is covered by no permission.
+/// Deleting comments is a comment change, permitted at P 3 only: no weaker than anything added
+/// beside it, so it is the verdict whatever else the array gained.
+fn annot_change(doc: &Document, old: &Document, was: &[ObjRef], now: &[ObjRef]) -> &'static str {
+    let mut removed = was.iter().filter(|r| !now.contains(r)).peekable();
+    if removed.peek().is_none() {
+        let added: Vec<ObjRef> = now.iter().filter(|r| !was.contains(r)).copied().collect();
+        added_annots(doc, &added)
+    } else if removed.any(|r| old.get(*r).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget"))) {
+        kind::OTHER
+    } else {
+        kind::COMMENTS
+    }
+}
+
 fn refs(doc: &Document, o: Option<&Object>) -> Vec<ObjRef> {
     o.map(|o| doc.resolve(o)).and_then(|a| a.as_array().map(|a| a.iter().filter_map(Object::as_ref).collect())).unwrap_or_default()
 }
@@ -864,11 +880,7 @@ fn change_kind(doc: &Document, old: &Document, d: &Dict, before: Option<&Dict>) 
         Some(b"Page") => {
             return match before {
                 Some(b) if without(d, &[b"Annots"]) != without(b, &[b"Annots"]) => kind::PAGE_CONTENT,
-                Some(b) => {
-                    let was = refs(old, b.get(b"Annots"));
-                    let added: Vec<ObjRef> = refs(doc, d.get(b"Annots")).into_iter().filter(|r| !was.contains(r)).collect();
-                    added_annots(doc, &added)
-                }
+                Some(b) => annot_change(doc, old, &refs(old, b.get(b"Annots")), &refs(doc, d.get(b"Annots"))),
                 None => kind::COMMENTS,
             };
         }

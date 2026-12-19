@@ -110,9 +110,10 @@ impl PageXform {
         Rect::from_two_pos(self.norm_to_screen(g[0] / self.pw, g[1] / self.ph), self.norm_to_screen(g[2] / self.pw, g[3] / self.ph))
     }
 
-    /// A PDF user-space rect (crop box, document `/Rotate`) → screen rect.
+    /// A PDF user-space rect (crop box, document `/Rotate`) → screen rect. The document's
+    /// pages are untrusted, so a page past their end gives an empty rect instead of a panic.
     pub fn user_rect(&self, info: &DocInfo, page: usize, r: [f32; 4]) -> Rect {
-        let p = &info.pages[page];
+        let Some(p) = info.pages.get(page) else { return Rect::NOTHING };
         let [cx0, cy0, cx1, cy1] = p.crop;
         let (cw, ch) = ((cx1 - cx0).max(1.0), (cy1 - cy0).max(1.0));
         let norm = |x: f32, y: f32| -> (f32, f32) {

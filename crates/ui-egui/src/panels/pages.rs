@@ -122,17 +122,41 @@ pub(super) fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut cr
     let usual = (ui.available_width() - 40.0).clamp(1.0, 150.0);
     let w = (usual * view.thumbnail_zoom()).min(available);
     let count = info.pages.len();
+    let clip = ui.clip_rect();
+    // Only the rows in and near the viewport build their widgets and interact; the rest just
+    // reserve their place, so a document of many pages draws a panel of the rows in view. Rows
+    // being dragged always build: a drag ends on the page it started from, even when the
+    // auto-scroll has carried it out of view, and the drop needs its `drag_stopped`.
+    let dragging = view.panel_drag.clone();
     let mut rows: Vec<Rect> = Vec::with_capacity(info.pages.len());
     let mut dropped = false;
     for (i, p) in info.pages.iter().enumerate() {
+        let h = w * p.height / p.width.max(1.0);
+        let dragged_row = dragging.as_ref().is_some_and(|m| m.contains(&i));
+        let selected_row = i == view.current;
+        // Where this row will sit: a centred block of the thumbnail's size at the cursor, one
+        // row per page. Off-screen rows (unless dragged) reserve that space without building a
+        // widget: no label to lay out, nothing to paint, nothing to click. The current page
+        // still scrolls its reserved place into view.
+        let near = {
+            let slot = vec2(w + 16.0, h + 16.0);
+            Rect::from_center_size(pos2(ui.cursor().center().x, ui.cursor().top() + slot.y / 2.0), slot)
+        };
+        if !near.intersects(clip.expand(300.0)) && !dragged_row && !selected_row {
+            // Tests and screen readers still see the page's place, even though this row does
+            // not build its thumbnail or interact this frame.
+            let info = crate::i18n::fmt(tl!("Page {label}"), &[("label", &p.label)]);
+            let (rect, resp) = ui.allocate_exact_size(vec2(w + 16.0, h + 16.0), Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, false, info.clone()));
+            ui.add_space(4.0);
+            rows.push(rect);
+            continue;
+        }
         ui.vertical_centered(|ui| {
-            let h = w * p.height / p.width.max(1.0);
             let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
             let (rect, resp) = ui.allocate_exact_size(vec2(w + 16.0, h + 16.0), sense);
             rows.push(rect);
-            if rect.intersects(ui.clip_rect().expand(200.0)) {
-                view.need_thumbnail(i, rect.intersects(ui.clip_rect()));
-            }
+            view.need_thumbnail(i, rect.intersects(clip));
             // Only the primary button drags pages (the middle button scrolls, the secondary one opens the menu).
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if !view.target_pages().contains(&i) {

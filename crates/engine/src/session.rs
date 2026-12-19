@@ -18,7 +18,7 @@ use crate::{
     use_layer_choices, writable, xfa, xfa_sync_datasets,
 };
 
-mod editing;
+pub(crate) mod editing;
 mod files;
 mod save;
 mod view;

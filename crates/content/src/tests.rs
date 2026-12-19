@@ -209,6 +209,16 @@ fn filtered_unknown_and_damaged_inline_images_end_where_the_renderer_ends_them()
     }
 }
 
+/// The renderer reads an image whose parameters this parser can't (a stray operand before `ID`):
+/// the page draws an image `ops` doesn't hold, so it is counted as ambiguous rather than dropped
+/// silently.
+#[test]
+fn an_inline_image_read_by_the_renderer_but_not_here_is_ambiguous() {
+    let parsed = parse(b"q BI /W 1 /H 1 /BPC 8 /CS /G 7 ID \x80 EI Q");
+    assert_eq!(parsed.ops.iter().map(|op| op.op.as_slice()).collect::<Vec<_>>(), [b"q".as_slice(), b"Q"]);
+    assert_eq!(parsed.ambiguous_images, 1);
+}
+
 /// A zlib stream (one stored block) for 64 DeviceGray samples whose bytes hold " EI\n" at offset 41,
 /// the way a stored deflate block copies incompressible samples verbatim (#3579).
 const FLATE_WITH_EI: &str = "789c014000bfffed746159d50788f7ea604984cd08e00b4c8983207f56fe82c77ef8dfb8b9a3a586382045490a3120\
@@ -565,4 +575,64 @@ fn invert_accepts_small_scale_and_rejects_singular() {
     assert!(Matrix([f64::NAN, 0., 0., 1., 0., 0.]).invert().is_none());
     // A subnormal scale passes the relative check but its inverse overflows (CodeRabbit on #5703).
     assert!(Matrix([1e-310, 0., 0., 1., 0., 0.]).invert().is_none());
+}
+
+/// Failed operands that read to the end of the stream (an unterminated array, hex string or
+/// dictionary, or unreadable inline-image parameters) are not retried from every byte without
+/// end: the bytes they read stay proportional to the stream, through both [`parse`] and [`ops`].
+#[test]
+fn failed_operands_read_a_bounded_multiple_of_the_stream() {
+    let n = 1 << 18;
+    for (junk, len) in [("[", 1), ("<", 1), ("<< /a ", 6), ("BI /K ( EI ", 11)] {
+        let mut src = junk.repeat(n / len).into_bytes();
+        src.extend_from_slice(b"\n1 0 0 1 0 0 cm");
+        let limit = src.len() * (RESCAN_PER_BYTE + 2) + MIN_RESCAN + src.len();
+        RESCANNED.with(|c| c.set(0));
+        let p = parse(&src);
+        let rescanned = RESCANNED.with(|c| c.get());
+        assert!(rescanned <= limit, "{junk:?}: {rescanned} bytes read for a {}-byte stream", src.len());
+        assert!(p.skipped > 0, "{junk:?}");
+        RESCANNED.with(|c| c.set(0));
+        let streamed = ops(&src).count();
+        let rescanned = RESCANNED.with(|c| c.get());
+        assert!(rescanned <= limit, "{junk:?}: {rescanned} bytes read streaming a {}-byte stream", src.len());
+        assert_eq!(streamed, p.ops.len(), "{junk:?}");
+    }
+    // A short stray opener still recovers byte by byte, keeping what follows it.
+    let p = parse(b"[ 1 0 0 1 0 0 cm");
+    assert_eq!(p.ops.last().and_then(|o| o.nums::<6>()), Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    let p = parse(b"<< /a 1 0 0 1 0 0 cm");
+    assert_eq!(p.ops.last().map(|o| o.op.clone()), Some(b"cm".to_vec()));
+}
+
+/// Operands without an operator are not all held: only the last [`MAX_OPERANDS`] or so are kept
+/// for the operator that may follow, and the rest count as skipped.
+#[test]
+fn operands_without_an_operator_are_bounded() {
+    let n = 100_000;
+    let mut src = "1 ".repeat(n).into_bytes();
+    src.extend_from_slice(b"0 0 1 0 0 cm");
+    let p = parse(&src);
+    let cm = p.ops.last().expect("the cm operator");
+    assert!(cm.operands.len() <= 2 * MAX_OPERANDS, "{} operands kept", cm.operands.len());
+    assert_eq!(cm.nums::<6>(), Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    assert_eq!(p.skipped + cm.operands.len(), n + 5);
+    assert_eq!(cm.span.start, 0);
+}
+
+/// `skipped` counts bytes: operands dropped without an operator count their bytes, not 1 each.
+#[test]
+fn dropped_operands_count_their_bytes() {
+    let p = parse(b"q Q 123 /Name (str)");
+    assert_eq!(p.skipped, b"123".len() + b"/Name".len() + b"(str)".len());
+}
+
+#[test]
+fn parse_limited_stops_at_the_operator_ceiling() {
+    let pieces = Pieces::join(&[b"q\n".repeat(10), b"Q\n".repeat(10)]);
+    assert_eq!(pieces.parse_limited(20).map(|p| p.ops.len()), Some(20));
+    assert!(pieces.parse_limited(19).is_none());
+    // Same result as parse() when it fits.
+    assert_eq!(pieces.parse_limited(100).unwrap().ops, pieces.parse().ops);
+    assert!(pieces.parse_limited(0).is_none());
 }

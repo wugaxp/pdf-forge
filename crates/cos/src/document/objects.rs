@@ -4,7 +4,8 @@ use super::reader::find;
 use super::state::{LENGTHS, LoadGuard, ObjStm, ObjectReader, ReadState, Slot, SourceIdentity, held_bytes, objstm_member};
 use super::xref::{Revision, XrefEntry, XrefIndex};
 use super::{
-    Arc, CosError, Cow, Dict, Document, Lexer, MAX_DECODED, MAX_JBIG2_GLOBALS, ObjRef, Object, Stream, is_whitespace, parse_indirect_shared,
+    Arc, CosError, Cow, Dict, Document, Lexer, MAX_ALLOC_PROBES, MAX_DECODED, MAX_JBIG2_GLOBALS, ObjRef, Object, Stream, is_whitespace,
+    parse_indirect_shared,
 };
 
 /// The most decoded `/JBIG2Globals` a document keeps for its images to share (see
@@ -741,9 +742,18 @@ impl Document {
         }
     }
 
+    /// An edit to `num` replaces or frees the object it names. If it was an object stream,
+    /// members not individually overlaid must not keep reading the stream's old decoded table.
+    fn forget_decoded_objstm(&self, num: u32) {
+        if let Ok(mut streams) = self.objstms.lock() {
+            streams.remove(&num);
+        }
+    }
+
     /// Replace an object (keeping its generation).
     pub fn set(&mut self, r: ObjRef, obj: impl Into<Object>) {
         let obj = self.adopt(obj.into());
+        self.forget_decoded_objstm(r.num);
         self.overlay.insert(r.num, Slot::Set(r.generation, Arc::new(obj)));
         if r.num >= self.next_num {
             self.next_num = r.num.saturating_add(1);
@@ -761,6 +771,7 @@ impl Document {
         let alias = self.alternate_generation(r);
         if let Some(alias) = alias {
             let obj = self.adopt(obj.into());
+            self.forget_decoded_objstm(r.num);
             self.overlay.insert(r.num, Slot::RepairedSet(r.generation, alias, Arc::new(obj)));
         } else {
             self.set(r, obj);
@@ -783,26 +794,43 @@ impl Document {
     }
 
     /// Add a new indirect object and return its reference.
+    ///
+    /// When no object number is free (see `allocate_num`), the returned reference is the
+    /// free-list head `0 0`, nothing is added, and the error is kept in `alloc_error`:
+    /// saves refuse such a document rather than embed a reference that points nowhere.
     pub fn add(&mut self, obj: impl Into<Object>) -> ObjRef {
-        let r = ObjRef::new(self.allocate_num(), 0);
-        let obj = self.adopt(obj.into());
-        self.overlay.insert(r.num, Slot::Set(0, Arc::new(obj)));
-        r
+        match self.allocate_num() {
+            Ok(num) => {
+                let obj = self.adopt(obj.into());
+                self.overlay.insert(num, Slot::Set(0, Arc::new(obj)));
+                ObjRef::new(num, 0)
+            }
+            Err(e) => {
+                self.alloc_error = Some(e);
+                ObjRef::new(0, 0)
+            }
+        }
     }
 
     /// Find a never-used number, retaining the high-water mark for incremental /Size.
     /// Exhausted hints fall back to gaps without replacing source or overlay objects.
-    fn allocate_num(&mut self) -> u32 {
+    /// Probing is capped ([`MAX_ALLOC_PROBES`]): a document whose number space has filled up
+    /// must fail the allocation instead of circling it forever.
+    fn allocate_num(&mut self) -> Result<u32, CosError> {
         let mut num = if self.next_num == u32::MAX { 1 } else { self.next_num.max(1) };
-        while self.entries.lookup(num, &self.data).is_some() || self.overlay.contains_key(&num) {
+        for _ in 0..MAX_ALLOC_PROBES {
+            if self.entries.lookup(num, &self.data).is_none() && !self.overlay.contains_key(&num) {
+                self.next_num = self.next_num.max(num.saturating_add(1));
+                return Ok(num);
+            }
             num = if num == u32::MAX - 1 { 1 } else { num + 1 };
         }
-        self.next_num = self.next_num.max(num.saturating_add(1));
-        num
+        Err(CosError::Syntax { offset: 0, detail: "no free object number remains: the cross-reference number space is exhausted".into() })
     }
 
     /// Delete an object (its number becomes free with the next generation).
     pub fn free(&mut self, r: ObjRef) {
+        self.forget_decoded_objstm(r.num);
         self.overlay.insert(r.num, Slot::Freed(r.generation.saturating_add(1)));
     }
 
@@ -813,6 +841,7 @@ impl Document {
     pub fn free_unlinked_additions(&mut self) {
         for num in crate::writer::unlinked_additions(self) {
             let generation = self.generation(num);
+            self.forget_decoded_objstm(num);
             self.overlay.insert(num, Slot::Freed(generation));
         }
     }
@@ -874,6 +903,7 @@ impl Document {
             let object = current_reader.try_get(ObjRef::new(num, generation))?;
             if let Some(alias) = current.alternate_generation(ObjRef::new(num, generation)) {
                 let object = self.adopt((*object).clone());
+                self.forget_decoded_objstm(num);
                 self.overlay.insert(num, Slot::RepairedSet(generation, alias, Arc::new(object)));
                 self.next_num = self.next_num.max(num.saturating_add(1));
             } else {

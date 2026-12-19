@@ -2,6 +2,8 @@
 //! (replaced blue, inserted green, deleted red), shades them on the newer document's pages, and
 //! offers a report or the differences as comments.
 
+use std::collections::HashMap;
+
 use egui::{Align, Color32, Layout};
 use pdfcraft_engine::DocId;
 use pdfcraft_engine::compare::{Comparison, Kind};
@@ -9,10 +11,52 @@ use pdfcraft_engine::compare::{Comparison, Kind};
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, RightPanel, widgets};
 
+type CompareOutput = Result<(Comparison, Vec<(usize, [f64; 4])>, Vec<usize>), String>;
+
+/// At most this many pages of both documents together may be compared on the UI thread (tests
+/// and wasm run inline whatever the count). Counting pages, not bytes: comparing reads every word
+/// and rasterizes every page, and a small file can hold hundreds of pages.
+const INLINE_COMPARE_PAGES: usize = 8;
+
+/// A document as a comparison read it: its bytes and edit generation. A result computed from
+/// anything else describes pages as they were, and is dropped instead of shown.
+pub(crate) struct Anchor {
+    bytes: std::sync::Arc<Vec<u8>>,
+    generation: u64,
+}
+
+impl Anchor {
+    fn of(doc: &pdfcraft_engine::Document) -> Self {
+        Self { bytes: doc.bytes.clone(), generation: doc.edit_generation() }
+    }
+
+    /// Whether `doc` is still the document this anchor was taken from (edited, saved, reloaded
+    /// and reopened all give it new bytes or a new generation).
+    fn holds(&self, doc: &pdfcraft_engine::Document) -> bool {
+        self.generation == doc.edit_generation() && std::sync::Arc::ptr_eq(&self.bytes, &doc.bytes)
+    }
+}
+
+/// A comparison running off the UI thread. Comparing two large files reads every word and
+/// rasterizes every page; doing that while painting froze the window.
+pub(crate) struct CompareJob {
+    rx: std::sync::mpsc::Receiver<CompareOutput>,
+    old: DocId,
+    new: DocId,
+    /// The documents as the worker read them: its result is dropped if either is not the same
+    /// document any more when it arrives.
+    old_anchor: Anchor,
+    new_anchor: Anchor,
+}
+
 /// The last comparison.
 pub struct CompareState {
     pub old: DocId,
     pub new: DocId,
+    /// The documents as the comparison read them (see [`Anchor`]): while either keeps its
+    /// identity, this result describes it and its shading stays.
+    old_anchor: Anchor,
+    new_anchor: Anchor,
     pub result: Comparison,
     /// The pages of the new file this comparison covers (0-based; empty: every page).
     pub pages: Vec<usize>,
@@ -199,27 +243,115 @@ impl PdfCraftApp {
         }
     }
 
-    /// Compare the chosen older document with the active one and show the differences.
+    /// Compare the chosen older document with the active one and show the differences. The work
+    /// runs on a worker thread; [`Self::poll_compare`] installs the result.
     pub fn run_compare(&mut self) {
-        let Some((i, new)) = self.active_ids() else { return };
+        let Some((_, new)) = self.active_ids() else { return };
         let Some(old) = self.compare_old else { return };
-        let count = self.views.get(i).map_or(0, |v| v.page_count());
+        if self.compare_job.is_some() {
+            self.notify_tr("A comparison is already running");
+            return;
+        }
+        let (Some(a), Some(b)) = (self.session.get(old), self.session.get(new)) else { return };
+        let (old_bytes, old_password) = (a.bytes.clone(), a.password.clone());
+        let (new_bytes, new_password) = (b.bytes.clone(), b.password.clone());
+        let (old_anchor, new_anchor) = (Anchor::of(a), Anchor::of(b));
+        let total = a.info.pages.len() + b.info.pages.len();
+        let count = self.views.iter().find(|v| v.id == new).map_or(0, |v| v.page_count());
         let pages = match crate::page_selection_ui::parse(&self.compare_pages, count) {
             Ok(pages) => pages,
             Err(e) => return self.notify_error(e.said(&|s| crate::i18n::t(s).to_string())),
         };
-        match self.session.compare_pages(old, new, &pages) {
-            Ok(result) => {
-                let mut visual = self.session.compare_visual(old, new, 72.0).unwrap_or_default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work = move || {
+            let run = || -> CompareOutput {
+                let mut session = pdfcraft_engine::Session::new();
+                let old_id = session.open("old", None, old_bytes, old_password.as_deref()).map_err(|e| e.to_string())?;
+                let new_id = session.open("new", None, new_bytes, new_password.as_deref()).map_err(|e| e.to_string())?;
+                let result = session.compare_pages(old_id, new_id, &pages).map_err(|e| e.to_string())?;
+                let mut visual = session.compare_visual(old_id, new_id, 72.0).unwrap_or_default();
                 if !pages.is_empty() {
                     visual.retain(|(page, _)| pages.contains(page));
                 }
+                Ok((result, visual, pages))
+            };
+            let _ = tx.send(run());
+        };
+        // A comparison reads every word and rasterizes every page. Tests and wasm (no threads)
+        // run it now; otherwise only documents of few pages in all may run it on the UI thread,
+        // because file size says nothing about the work: a small file can hold hundreds of pages.
+        let inline = cfg!(target_arch = "wasm32") || self.run_inline || total <= INLINE_COMPARE_PAGES;
+        if inline {
+            work();
+            self.compare_job = Some(CompareJob { rx, old, new, old_anchor, new_anchor });
+            self.poll_compare();
+        } else if std::thread::Builder::new().name("pdfcraft-compare".into()).spawn(work).is_err() {
+            self.notify_tr("Could not start the comparison");
+        } else {
+            self.compare_job = Some(CompareJob { rx, old, new, old_anchor, new_anchor });
+            self.notify_tr("Comparing…");
+        }
+    }
+
+    /// Drop the comparison (and its shading) once either document is not the one it was computed
+    /// from: its list and shading describe pages as they were. The differences "Mark as comments"
+    /// writes are the one exception — they are comments on the new file, not changes to the
+    /// compared text or pages — so [`Self::compare_action`] re-anchors the comparison after them.
+    fn refresh_compare(&mut self) {
+        let stale = match self.compare.as_ref() {
+            None => return,
+            Some(s) => {
+                let old_gone = self.session.get(s.old).is_none_or(|d| !s.old_anchor.holds(d));
+                let new_gone = self.session.get(s.new).is_none_or(|d| !s.new_anchor.holds(d));
+                old_gone || new_gone
+            }
+        };
+        if !stale {
+            return;
+        }
+        let cleared = self.compare.take().map(|s| (s.old, s.new));
+        if let Some((old, new)) = cleared {
+            for id in [old, new] {
+                if let Some(v) = self.views.iter_mut().find(|v| v.id == id) {
+                    v.compare_marks.clear();
+                }
+            }
+        }
+    }
+
+    /// Install a finished comparison, if one is ready.
+    pub(crate) fn poll_compare(&mut self) {
+        self.refresh_compare();
+        let Some(job) = self.compare_job.as_ref() else { return };
+        let result = match job.rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the comparison worker stopped".to_string()),
+        };
+        let Some(job) = self.compare_job.take() else { return };
+        // The result was read from both documents as they were: it is dropped, and said to be,
+        // once either is not that document any more (edited, saved, reloaded or closed).
+        let current =
+            self.session.get(job.old).is_some_and(|d| job.old_anchor.holds(d)) && self.session.get(job.new).is_some_and(|d| job.new_anchor.holds(d));
+        if !current {
+            self.notify_tr("The documents changed while the comparison was running, so its result was dropped.");
+            return;
+        }
+        match result {
+            Ok((result, visual, pages)) => {
                 let n = result.changes.len();
                 // Side by side when the old version is open in a tab and the window has the room.
-                let side_by_side = self.views.iter().any(|v| v.id == old) && self.ctx.as_ref().is_none_or(|c| c.content_rect().width() >= 1000.0);
-                self.compare = Some(crate::compare_ui::CompareState {
-                    old,
-                    new,
+                let side_by_side = self.views.iter().any(|v| v.id == job.old) && self.ctx.as_ref().is_none_or(|c| c.content_rect().width() >= 1000.0);
+                self.compare = Some(CompareState {
+                    old: job.old,
+                    new: job.new,
+                    old_anchor: job.old_anchor,
+                    new_anchor: job.new_anchor,
                     result,
                     pages,
                     visual,
@@ -230,7 +362,9 @@ impl PdfCraftApp {
                     show_text: true,
                     show_visual: true,
                 });
-                self.shade_compare(i);
+                // The shading lands on those documents wherever their tabs are now: a tab can be
+                // closed or dragged elsewhere while the worker runs.
+                self.shade_compare();
                 self.right = Some(RightPanel::Compare);
                 self.notify(if n == 0 {
                     tl!("The text is the same").to_string()
@@ -240,23 +374,26 @@ impl PdfCraftApp {
                     crate::i18n::fmt(tl!("{n} differences found"), &[("n", &n.to_string())])
                 });
             }
-            Err(e) => self.notify_error(e),
+            Err(e) => self.notify(e),
         }
     }
 
-    pub(crate) fn compare_action(&mut self, index: usize, a: PanelAction) {
-        let Some(s) = self.compare.as_mut() else { return };
+    pub(crate) fn compare_action(&mut self, a: PanelAction) {
+        let Some(s) = self.compare.as_ref() else { return };
         let (old, new, pages) = (s.old, s.new, s.pages.clone());
         match a {
             PanelAction::Select(i) => {
-                s.selected = Some(i);
                 let Some(ch) = s.result.changes.get(i) else { return };
                 let rect = ch.new.rects.first().copied().or(ch.new.near).unwrap_or_default();
                 let page = ch.new.page;
                 let old_target = (ch.old.page, ch.old.rects.first().copied().or(ch.old.near).unwrap_or_default());
-                let v = &mut self.views[index];
-                v.go_to_page(page);
-                v.flash = Some((page, rect.map(|x| x as f32), 0.0));
+                if let Some(s) = self.compare.as_mut() {
+                    s.selected = Some(i);
+                }
+                if let Some(v) = self.views.iter_mut().find(|v| v.id == new) {
+                    v.go_to_page(page);
+                    v.flash = Some((page, rect.map(|x| x as f32), 0.0));
+                }
                 // The old file's half jumps to its side of the change too.
                 if let Some(oi) = self.views.iter().position(|v| v.id == old) {
                     let v = &mut self.views[oi];
@@ -265,18 +402,28 @@ impl PdfCraftApp {
                 }
             }
             PanelAction::SideBySide(on) => {
-                s.side_by_side = on;
-                s.leader = 1;
+                if let Some(s) = self.compare.as_mut() {
+                    s.side_by_side = on;
+                    s.leader = 1;
+                }
             }
             PanelAction::Show { text, visual } => {
-                s.show_text = text;
-                s.show_visual = visual;
-                self.shade_compare(index);
+                if let Some(s) = self.compare.as_mut() {
+                    s.show_text = text;
+                    s.show_visual = visual;
+                }
+                self.shade_compare();
             }
             PanelAction::Mark => match self.session.mark_differences_of(old, new, &pages) {
                 Ok(n) => {
-                    if let Some(info) = self.session.get(new).map(|d| d.info.clone()) {
-                        self.views[index].document_changed(&info);
+                    let info = self.session.get(new).map(|d| d.info.clone());
+                    if let (Some(info), Some(v)) = (info, self.views.iter_mut().find(|v| v.id == new)) {
+                        v.document_changed(&info);
+                    }
+                    // The marks are comments on the new file: the compared text and pages are
+                    // the same ones, so the comparison stays and follows this write of its own.
+                    if let (Some(s), Some(doc)) = (self.compare.as_mut(), self.session.get(new)) {
+                        s.new_anchor = Anchor::of(doc);
                     }
                     self.notify(if n == 1 {
                         tl!("Added 1 comment").to_string()
@@ -296,9 +443,10 @@ impl PdfCraftApp {
             },
             PanelAction::Clear => {
                 self.compare = None;
-                self.views[index].compare_marks.clear();
-                if let Some(oi) = self.views.iter().position(|v| v.id == old) {
-                    self.views[oi].compare_marks.clear();
+                for id in [old, new] {
+                    if let Some(v) = self.views.iter_mut().find(|v| v.id == id) {
+                        v.compare_marks.clear();
+                    }
                 }
                 self.right = None;
             }
@@ -307,13 +455,13 @@ impl PdfCraftApp {
 }
 
 impl PdfCraftApp {
-    /// Shade the comparison on the new file's pages (view `index`) and, when it is open, the old
-    /// file's, with the kinds of change the filter shows.
-    fn shade_compare(&mut self, index: usize) {
+    /// Shade the comparison on the new file's pages and, when it is open, the old file's, with
+    /// the kinds of change the filter shows. Both are found by document, wherever their tabs are.
+    fn shade_compare(&mut self) {
         let Some(s) = self.compare.as_ref() else { return };
-        let old = s.old;
+        let (old, new) = (s.old, s.new);
         let (old_marks, new_marks) = (shading(s, true), shading(s, false));
-        if let Some(v) = self.views.get_mut(index) {
+        if let Some(v) = self.views.iter_mut().find(|v| v.id == new) {
             v.compare_marks = new_marks;
         }
         if let Some(v) = self.views.iter_mut().find(|v| v.id == old) {
@@ -327,20 +475,28 @@ impl PdfCraftApp {
 /// shading. Hidden kinds are left out after the overlap test, so hiding the text does not uncover
 /// the visual differences a text change explains.
 fn shading(s: &CompareState, old: bool) -> Vec<(usize, [f32; 4], Color32)> {
-    let overlaps = |p: usize, r: [f32; 4], marks: &[(usize, [f32; 4], Color32)]| {
-        marks.iter().any(|(mp, m, _)| *mp == p && m[0] <= r[2] && r[0] <= m[2] && m[1] <= r[3] && r[1] <= m[3])
-    };
+    let overlaps = |r: [f32; 4], marks: &[[f32; 4]]| marks.iter().any(|m| m[0] <= r[2] && r[0] <= m[2] && m[1] <= r[3] && r[1] <= m[3]);
     let mut text = Vec::new();
+    // The overlap test reads one page's marks, not every page's: a document with many
+    // differences is not compared region against region across the whole file.
+    let mut text_by_page: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
     for ch in s.result.changes.iter().filter(|ch| !(old && ch.kind == Kind::Inserted)) {
         let side = if old { &ch.old } else { &ch.new };
-        text.extend(side.rects.iter().map(|r| (side.page, r.map(|v| v as f32), colour(ch.kind))));
+        for r in &side.rects {
+            let r = r.map(|v| v as f32);
+            text.push((side.page, r, colour(ch.kind)));
+            text_by_page.entry(side.page).or_default().push(r);
+        }
     }
     let mut visual = Vec::new();
+    let mut visual_by_page: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
     for (p, r) in &s.visual {
         let r = r.map(|v| v as f32);
+        let on = |by_page: &HashMap<usize, Vec<[f32; 4]>>| by_page.get(p).is_some_and(|marks| overlaps(r, marks));
         // The old file's half also skips a region overlapping one it already shades.
-        if !overlaps(*p, r, &text) && !(old && overlaps(*p, r, &visual)) {
+        if !on(&text_by_page) && !(old && on(&visual_by_page)) {
             visual.push((*p, r, VISUAL));
+            visual_by_page.entry(*p).or_default().push(r);
         }
     }
     let mut out = if s.show_text { text } else { Vec::new() };
@@ -440,5 +596,179 @@ pub(crate) fn compare_area(app: &mut PdfCraftApp, old: usize, new: usize, ui: &m
             ui.ctx().request_repaint();
         }
         c.prev_scroll = offsets;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Anchor, CompareJob, CompareState, INLINE_COMPARE_PAGES, PanelAction};
+    use crate::PdfCraftApp;
+    use pdfcraft_engine::compare::Comparison;
+
+    /// `n` pages of one word each: small on disk, but every page is work for a comparison, which
+    /// reads every word and rasterizes every page.
+    fn pages(n: usize) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Count {n} /Kids [{}] >>", (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect::<Vec<_>>().join(" ")),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        for i in 0..n {
+            let content = format!("BT /F1 18 Tf 72 700 Td (Page {}) Tj ET", i + 1);
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                5 + 2 * i
+            ));
+            objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+        }
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+        out
+    }
+
+    /// Two versions of one document that differ in one word.
+    fn versions() -> (Vec<u8>, Vec<u8>) {
+        let s = pdfcraft_engine::Session::new();
+        (
+            s.create_from_text("t", "Delivery within five days.").unwrap().to_vec(),
+            s.create_from_text("t", "Delivery within three days.").unwrap().to_vec(),
+        )
+    }
+
+    /// What a comparison reports: its marks, the boxes it moved, and the pages it could not.
+    type ComparisonResult = (Comparison, Vec<(usize, [f64; 4])>, Vec<usize>);
+
+    /// The comparison of two versions, as the worker thread computes it.
+    fn comparison(old: &[u8], new: &[u8]) -> ComparisonResult {
+        let mut session = pdfcraft_engine::Session::new();
+        let a = session.open("old", None, old.to_vec().into(), None).unwrap();
+        let b = session.open("new", None, new.to_vec().into(), None).unwrap();
+        (session.compare(a, b).unwrap(), Vec::new(), Vec::new())
+    }
+
+    fn app_with(old: Vec<u8>, new: Vec<u8>) -> PdfCraftApp {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("old.pdf", None, old).unwrap();
+        app.open_bytes("new.pdf", None, new).unwrap();
+        app.compare_old = Some(app.views[0].id);
+        app
+    }
+
+    /// A result that arrives after either document changed describes pages as they were: it is
+    /// dropped, and said to be, instead of shown against the documents as they are.
+    #[test]
+    fn a_result_that_arrives_after_the_documents_changed_is_dropped() {
+        let (old, new) = versions();
+        let mut app = app_with(old.clone(), new.clone());
+        let (old_id, new_id) = (app.views[0].id, app.views[1].id);
+        // The worker's result is in flight while the new document is edited.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.compare_job = Some(CompareJob {
+            rx,
+            old: old_id,
+            new: new_id,
+            old_anchor: Anchor::of(app.session.get(old_id).unwrap()),
+            new_anchor: Anchor::of(app.session.get(new_id).unwrap()),
+        });
+        assert!(app.apply_edit_in(new_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        let _ = tx.send(Ok(comparison(&old, &new)));
+        app.poll_compare();
+        assert!(app.compare.is_none(), "the result describes the document as it was");
+    }
+
+    /// A result lands on the documents it was computed from, wherever their tabs are by then:
+    /// a tab can be dragged elsewhere or closed while the worker runs, and a tab index captured
+    /// at the start would shade an unrelated tab (or none).
+    #[test]
+    fn a_result_lands_on_its_documents_wherever_their_tabs_are() {
+        let (old, new) = versions();
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("old.pdf", None, old.clone()).unwrap();
+        app.open_bytes("other.pdf", None, pdfcraft_engine::Session::new().create_from_text("t", "Unrelated.").unwrap().to_vec()).unwrap();
+        app.open_bytes("new.pdf", None, new.clone()).unwrap();
+        let (old_id, new_id) = (app.views[0].id, app.views[2].id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.compare_job = Some(CompareJob {
+            rx,
+            old: old_id,
+            new: new_id,
+            old_anchor: Anchor::of(app.session.get(old_id).unwrap()),
+            new_anchor: Anchor::of(app.session.get(new_id).unwrap()),
+        });
+        // The tabs move and one closes while the comparison runs: [new, old, other] → [new, old].
+        app.move_tab(2, 0);
+        app.close_tab(2);
+        let _ = tx.send(Ok(comparison(&old, &new)));
+        app.poll_compare();
+        let c: &CompareState = app.compare.as_ref().expect("both documents are unchanged, so the comparison is kept");
+        assert_eq!((c.old, c.new), (old_id, new_id));
+        assert!(!app.views.iter().find(|v| v.id == old_id).unwrap().compare_marks.is_empty(), "shaded on its old file");
+        assert!(!app.views.iter().find(|v| v.id == new_id).unwrap().compare_marks.is_empty(), "and on its new file");
+        assert_eq!(app.views.len(), 2);
+    }
+
+    /// Once either document changes, the comparison is not about them any more: it and its
+    /// shading go.
+    #[test]
+    fn a_comparison_is_dropped_when_either_document_changes() {
+        let (old, new) = versions();
+        let mut app = app_with(old, new);
+        app.run_compare();
+        let (old_id, new_id) = {
+            let c = app.compare.as_ref().expect("a document of few pages is compared on the UI thread");
+            (c.old, c.new)
+        };
+        assert!(app.views.iter().any(|v| !v.compare_marks.is_empty()));
+        app.apply_edit_in(new_id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+        app.poll_compare();
+        assert!(app.compare.is_none());
+        assert!(app.views.iter().all(|v| v.compare_marks.is_empty()), "and the shading goes with it");
+        assert!(app.session.get(old_id).is_some());
+    }
+
+    /// "Mark as comments" writes comments on the new file: the compared text and pages are the
+    /// same ones, so the comparison stays and follows this write of its own.
+    #[test]
+    fn marking_the_differences_keeps_the_comparison() {
+        let (old, new) = versions();
+        let mut app = app_with(old, new);
+        app.run_compare();
+        assert!(app.compare.is_some());
+        app.compare_action(PanelAction::Mark);
+        app.poll_compare();
+        assert!(app.compare.is_some(), "comments do not change the compared text or pages");
+    }
+
+    /// A small file can hold hundreds of pages, and comparing reads every word and rasterizes
+    /// every page: only documents of few pages run on the UI thread. A larger one runs off it
+    /// and lands later, so the window stays responsive.
+    #[test]
+    fn a_many_page_comparison_runs_off_the_ui_thread() {
+        const { assert!(INLINE_COMPARE_PAGES < 20) };
+        let mut app = app_with(pages(20), pages(20));
+        app.run_compare();
+        assert!(app.compare.is_none(), "still running: not on the UI thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.compare.is_none() {
+            app.poll_compare();
+            assert!(std::time::Instant::now() < deadline, "the comparison never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Few pages in all: the work is done before the first repaint.
+        let mut small = app_with(pages(2), pages(2));
+        small.run_compare();
+        assert!(small.compare.is_some(), "small work runs inline");
     }
 }

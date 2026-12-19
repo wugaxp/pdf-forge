@@ -21,7 +21,7 @@ use crate::{PdfCraftApp, RightPanel};
 pub(super) mod tab_context;
 
 /// The app's name in the menus the layouts write (About, Hide, Quit).
-pub(crate) const APP_NAME: &str = "PdfCraft";
+pub(crate) const APP_NAME: &str = "PDF Forge";
 
 /// The top bar's width after the menus: the mode tabs, the search box and the buttons.
 const ROW_AFTER_MENUS: f32 = 720.0;
@@ -226,8 +226,7 @@ const SIGN: &[&str] = &[
     "sign.panel",
 ];
 const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab"];
-const HELP: &[&str] =
-    &["help.shortcuts", SEP, "help.app_page", "help.github", "help.website", "help.discord", SEP, "help.check_updates", SEP, "help.about"];
+const HELP: &[&str] = &["help.shortcuts", SEP, "help.github", "help.upstream", SEP, "help.check_updates", SEP, "help.about"];
 
 /// A registry shortcut as a craft-keymap chord: `command` is ⌘ (Ctrl elsewhere) and `mac_ctrl`
 /// the Control key on macOS. `None` for a key craft-keymap doesn't name.
@@ -392,7 +391,12 @@ impl PdfCraftApp {
             }
             None => match extra(id) {
                 Some((_, label, shortcut)) => (tl!(label).to_owned(), *shortcut),
-                None => (id.to_owned(), None),
+                // PdfCraft patch: the Help links come from the engine's one link table (see
+                // `pdfcraft_engine::links`), so their labels travel with their URLs.
+                None => match pdfcraft_engine::links::for_command(id) {
+                    Some(link) => (crate::i18n::menu_label(id, link.label), None),
+                    None => (id.to_owned(), None),
+                },
             },
         };
         let mut item = Item::new(id, label.map_or(english, str::to_owned));

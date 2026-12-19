@@ -7,6 +7,7 @@
 
 use pdfcraft_content::{Matrix, Pieces};
 use pdfcraft_cos::{DecodeBudget, Document, Object};
+use std::collections::{HashMap, HashSet};
 
 pub mod raster;
 
@@ -391,6 +392,8 @@ fn label_for(words: &[Word], rect: [f64; 4], right_of: bool) -> String {
 /// enough: dates split into day and month groups of two cells. Cells are square or taller
 /// than wide; an empty table of wider cells is not a comb.
 fn combs(boxes: &[[f64; 4]]) -> Vec<([f64; 4], usize)> {
+    // A repeated box adds nothing to a row, but every repeat would be searched against every cell.
+    let mut seen = std::collections::HashSet::new();
     let cells: Vec<[f64; 4]> = boxes
         .iter()
         .copied()
@@ -398,6 +401,7 @@ fn combs(boxes: &[[f64; 4]]) -> Vec<([f64; 4], usize)> {
             let (w, h) = (r[2] - r[0], r[3] - r[1]);
             (5.0..=30.0).contains(&w) && (8.0..=40.0).contains(&h) && w <= h * 1.2
         })
+        .filter(|r| seen.insert(r.map(f64::to_bits)))
         .collect();
     // `b` comes right after `a` in a row: same size, its left edge on a's right edge.
     let follows = |a: &[f64; 4], b: &[f64; 4]| {
@@ -500,7 +504,10 @@ pub fn detect(words: &[Word], shapes: &Shapes, existing: &[[f64; 4]], taken: &[S
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.rect[0].total_cmp(&b.1.rect[0])));
     let mut out: Vec<Candidate> = keyed.into_iter().map(|(_, c)| c).collect();
     // Unique names (Acrobat numbers repeats); unlabelled fields get Text1, Check Box1, …
-    let mut used: Vec<String> = taken.to_vec();
+    // The names are a set, and each base remembers the next number to try, so naming is linear
+    // in the fields however many share a label.
+    let mut used: HashSet<String> = taken.iter().cloned().collect();
+    let mut next: HashMap<String, usize> = HashMap::new();
     for c in &mut out {
         let base = if c.name.is_empty() {
             match c.kind {
@@ -511,13 +518,27 @@ pub fn detect(words: &[Word], shapes: &Shapes, existing: &[[f64; 4]], taken: &[S
             c.name.clone()
         };
         let mut name = if c.name.is_empty() { format!("{base}1") } else { base.clone() };
-        let mut n = 1;
+        let n = next.entry(base.clone()).or_insert(1);
         while used.contains(&name) {
-            n += 1;
+            *n += 1;
             name = format!("{base}{n}");
         }
-        used.push(name.clone());
+        used.insert(name.clone());
         c.name = name;
     }
     out
+}
+
+#[cfg(test)]
+mod comb_tests {
+    use super::combs;
+
+    #[test]
+    fn repeated_boxes_do_not_change_or_multiply_a_comb() {
+        let row = [[10.0, 10.0, 20.0, 22.0], [20.0, 10.0, 30.0, 22.0], [30.0, 10.0, 40.0, 22.0]];
+        let mut many = row.to_vec();
+        many.extend(std::iter::repeat_n(row[1], 5000));
+        assert_eq!(combs(&row), vec![([10.0, 10.0, 40.0, 22.0], 3)]);
+        assert_eq!(combs(&many), combs(&row));
+    }
 }

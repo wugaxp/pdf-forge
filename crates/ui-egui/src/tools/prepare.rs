@@ -157,6 +157,9 @@ pub struct PrepareView {
     marquee_before: Option<Vec<(String, usize)>>,
     /// Escape ends egui's drag too; ignore its release until the mouse is up.
     ignore_release: bool,
+    /// The Fields panel's rows as they were last built ([`crate::panels::Rows`]): a large form's
+    /// map and sort ran on every frame before they were kept.
+    pub(crate) field_rows: Option<std::sync::Arc<crate::panels::Rows>>,
 }
 
 impl PrepareView {
@@ -198,7 +201,7 @@ fn screen_rect(xf: &PageXform, info: &DocInfo, page: usize, r: [f64; 4]) -> Rect
 
 fn to_user(xf: &PageXform, info: &DocInfo, page: usize, p: Pos2) -> [f64; 2] {
     let (vx, vy) = xf.screen_to_view(p);
-    let u = info.pages[page].view_to_user(vx, vy);
+    let u = info.pages.get(page).map_or([vx, vy], |pg| pg.view_to_user(vx, vy));
     [u[0] as f64, u[1] as f64]
 }
 

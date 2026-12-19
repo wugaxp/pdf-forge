@@ -9,10 +9,16 @@
 // The settings object in `persist` is one `json!` literal past the default limit of 128.
 #![recursion_limit = "256"]
 
-/// PdfCraft as craft-update knows it, with its 128 px icon and accent colour: the update
-/// prompt shows both, and an AppImage's menu entry gets the icon.
+/// PDF Forge as craft-update knows it, with its 128 px icon and accent colour: the update
+/// prompt shows both, and an AppImage's menu entry gets the icon. The name, repository and
+/// developer are the fork's own (the old app-side check asked `wugaxp/pdf-forge`'s releases and
+/// identified as `PDF Forge`; craft-update derives both from this identity). The technical
+/// name `pdfcraft` and the `ai.storyteller.pdfcraft` ids stay (README, "Known limits").
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
+    name: "PDF Forge",
+    repo: "wugaxp/pdf-forge",
+    developer: "wugaxp",
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.pdfcraft.png")),
     accent: Some([0xb7, 0x02, 0x28]),
     ..craft_update::suite::PDFCRAFT
@@ -59,8 +65,31 @@ mod home;
 mod hotbar;
 mod panels;
 pub use print_ui::{Handling as PrintHandling, OptionsSource, PrintDraft, PrinterSource, Which as PrintWhich, system_printers};
-pub use redact_ui::{HiddenDraft, PagesDraft as RedactPagesDraft, RedactPrefs, SearchDraft as RedactSearchDraft, SearchMode as RedactSearchMode};
+pub use redact_ui::{
+    HiddenDraft, PagesDraft as RedactPagesDraft, RedactPrefs, SearchDraft as RedactSearchDraft, SearchMode as RedactSearchMode,
+    SearchOutcome as RedactSearchOutcome,
+};
 pub mod i18n;
+
+impl PdfCraftApp {
+    /// Today's date and its PDF text (Preferences ▸ Date format), computed at most once an
+    /// hour of the session clock — and again when the format, the date language or the
+    /// interface language changed — instead of on every frame.
+    pub(crate) fn today_stamp(&mut self) -> ((i64, u32, u32), Result<String, String>) {
+        let key = (
+            self.session.now_secs().div_euclid(3600),
+            self.session.date_format().to_string(),
+            self.session.date_language().map(str::to_string),
+            i18n::current().code().to_string(),
+        );
+        if self.today_stamp.as_ref().is_none_or(|(k, _)| *k != key) {
+            let value = (self.session.today(), date_text_for_pdf(&self.session));
+            self.today_stamp = Some((key, value));
+        }
+        self.today_stamp.as_ref().map_or(((1970, 1, 1), Err(String::new())), |(_, v)| v.clone())
+    }
+}
+
 pub mod theme;
 mod widgets;
 
@@ -202,7 +231,7 @@ struct GridDrop {
 /// threads). Dropping it (a new copy, the document closed) stops the reading.
 struct DocumentCopy {
     doc: DocId,
-    rx: std::sync::mpsc::Receiver<String>,
+    rx: std::sync::mpsc::Receiver<(String, bool)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -253,6 +282,10 @@ struct PendingOpen {
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
 }
+
+/// Today's date and its PDF text, plus the hour, format, date language and interface language
+/// they were computed from.
+type TodayStamp = ((i64, String, Option<String>, String), ((i64, u32, u32), Result<String, String>));
 
 pub struct PdfCraftApp {
     /// Tools side and pane widths; which panes are open is `left_open` and `right`.
@@ -386,9 +419,6 @@ pub struct PdfCraftApp {
     quit_session: Option<last_session::LastSession>,
     /// Preferences: reload a document when its file changes on disk (#431).
     pub reload_changed_files: bool,
-    /// Preferences: ask for a newer release when the desktop app starts (#5737). Off, the app
-    /// asks only from Help ▸ Check for updates.
-    pub update_check_at_start: bool,
     /// Preferences: tell the user, above the pages, that a document is secured (its security
     /// settings restrict changes). Off only hides that notice (#4035); kept in the settings.
     pub show_secured_notice: bool,
@@ -516,6 +546,11 @@ pub struct PdfCraftApp {
     pub ocr_verify: ocr_verify::OcrVerify,
     /// Background jobs (OCR, actions, listing pinned folders) run inline instead (tests).
     pub run_inline: bool,
+    /// Today's date and its PDF text, with the hour of the session clock, format, date
+    /// language and interface language they were computed from: the canvas stamps dates into
+    /// comments and forms every frame, and the formatted text is string work the frame need
+    /// not redo.
+    pub(crate) today_stamp: Option<TodayStamp>,
     /// Action Wizard: the user's actions, the dialog state, the running action and (tests) the
     /// files to use instead of a picker.
     pub custom_actions: Vec<pdfcraft_engine::actions::Action>,
@@ -529,10 +564,13 @@ pub struct PdfCraftApp {
     /// The Compare Files dialog's Pages field: the new file's pages to compare, empty for all.
     pub compare_pages: String,
     pub compare: Option<compare_ui::CompareState>,
+    pub(crate) compare_job: Option<compare_ui::CompareJob>,
     /// The JavaScript console and the Document JavaScripts draft.
     pub js_console: js_ui::JsConsole,
     pub doc_js: js_ui::DocJsDraft,
     pub a11y: a11y_ui::A11yState,
+    /// An accessibility check running off the UI thread, landing through `poll_a11y`.
+    pub(crate) a11y_job: Option<a11y_ui::A11yJob>,
     pub(crate) tags_state: tags_ui::State,
     /// Rules skipped by hand, for the document they were skipped in.
     pub a11y_skipped: std::collections::HashSet<(DocId, pdfcraft_engine::a11y::Rule)>,
@@ -684,6 +722,7 @@ pub struct PdfCraftApp {
     pub redact_before: Option<RedactPrefs>,
     pub redact_pages_draft: RedactPagesDraft,
     pub redact_search: RedactSearchDraft,
+    pub(crate) redact_search_job: Option<redact_ui::RedactSearchJob>,
     pub hidden_draft: HiddenDraft,
     pub print_draft: PrintDraft,
     pub link_draft: Option<LinkDraft>,

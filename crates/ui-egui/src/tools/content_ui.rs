@@ -15,11 +15,12 @@ use crate::page_router::{Hit, Owner};
 use crate::theme::Tokens;
 use crate::widgets;
 
-/// The colour of the warning under text the standard fonts can't draw.
+/// The colour of the warning under text the PDF text fonts can't draw.
 pub(crate) const UNDRAWABLE: Color32 = Color32::from_rgb(0xD7, 0x37, 0x3F);
 
 /// The first character of a draft that can't be drawn, as the engine decides it (it refuses
-/// such text, #125): outside the standard fonts and not shaped with the Arabic face.
+/// such text, #125): outside the standard fonts and not drawn with a craft-fonts script face
+/// (Chinese, Arabic, Hebrew or Thai).
 pub(crate) fn undrawable(d: &TextDraft, memo: &UndrawableMemo) -> Option<char> {
     // Checked as `finish` will commit it: without trailing whitespace.
     let t = AddedText { text: d.text.trim_end().to_string(), rect: d.rect, ..d.style.clone() };
@@ -51,10 +52,10 @@ pub(crate) fn undrawable_message(c: char) -> String {
 pub(crate) fn undrawn_message(n: &pdfcraft_engine::TextNotice) -> String {
     let template = if n.redrawn_elsewhere {
         tl!(
-            "This field's font can't draw “{c}” ({code}), so PdfCraft shows ? in its place. The value is saved, and other PDF viewers redraw the field from it."
+            "This field's font can't draw “{c}” ({code}), so PDF Forge shows ? in its place. The value is saved, and other PDF viewers redraw the field from it."
         )
     } else {
-        tl!("The fonts PdfCraft writes with can't draw “{c}” ({code}), so it shows as ? in every PDF viewer. The text is saved.")
+        tl!("The fonts PDF Forge writes with can't draw “{c}” ({code}), so it shows as ? in every PDF viewer. The text is saved.")
     };
     crate::i18n::fmt(template, &[("c", &n.ch.to_string()), ("code", &format!("U+{:04X}", u32::from(n.ch)))])
 }
@@ -121,7 +122,7 @@ impl ContentView {
     pub(crate) fn finish_draft(&mut self, added: &[Added]) -> Option<Edit> {
         self.draft.take().and_then(|d| finish(self, d, added))
     }
-    /// The draft's first character the standard fonts can't draw. Such a draft is kept open, and
+    /// The draft's first character the PDF text fonts can't draw. Such a draft is kept open, and
     /// counts as unsaved work, until it is corrected or discarded.
     pub(crate) fn blocked(&self) -> Option<char> {
         self.draft.as_ref().and_then(|d| undrawable(d, &self.undrawable))
@@ -300,16 +301,16 @@ pub fn default_style() -> AddedText {
     AddedText { size: 12.0, ..AddedText::default() }
 }
 
-/// Display-space rect → screen.
+/// Display-space rect → screen. The pages are untrusted: a page past their end is empty.
 fn screen_rect(xf: &PageXform, info: &DocInfo, page: usize, r: [f64; 4]) -> Rect {
-    let ph = info.pages[page].height as f64;
+    let Some(ph) = info.pages.get(page).map(|p| p.height as f64) else { return Rect::NOTHING };
     xf.view_rect([r[0] as f32, (ph - r[3]) as f32, r[2] as f32, (ph - r[1]) as f32])
 }
 
 /// Screen point → display space.
 fn to_display(xf: &PageXform, info: &DocInfo, page: usize, p: Pos2) -> [f64; 2] {
     let (vx, vy) = xf.screen_to_view(p);
-    [vx as f64, info.pages[page].height as f64 - vy as f64]
+    [vx as f64, info.pages.get(page).map_or(0.0, |pg| pg.height as f64) - vy as f64]
 }
 
 fn on_page(added: &[Added], page: usize) -> Vec<(usize, &Added)> {
@@ -760,7 +761,8 @@ pub(crate) fn editor(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, ad
                 cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
                 commit = done || resp.lost_focus() && !on_buttons && !outside && !view.objects.hold_editor;
             });
-            // Page text is drawn with the standard fonts; anything else would be saved as `?` (#125).
+            // Page text is drawn with the standard fonts or a craft-fonts script face; anything
+            // else would be saved as `?` (#125).
             undrawable = self::undrawable(t, memo);
             if let Some(c) = undrawable {
                 ui.label(egui::RichText::new(undrawable_message(c)).small().color(UNDRAWABLE));

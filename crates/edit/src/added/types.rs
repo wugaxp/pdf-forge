@@ -90,6 +90,15 @@ pub enum Align {
     Justify,
 }
 
+/// Which glyph forms Chinese text takes: Simplified (`Hans`) or Traditional (`Hant`). The
+/// interface language picks the default for new text; the choice travels with the item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChineseForm {
+    #[default]
+    Simplified,
+    Traditional,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddedText {
     /// The text box in display space; its width wraps the text and its top is the first line's
@@ -104,6 +113,8 @@ pub struct AddedText {
     pub align: Align,
     /// Extra space after every character, in points: the PDF's character spacing (`Tc`).
     pub char_spacing: f64,
+    /// Glyph forms for Chinese text.
+    pub chinese: ChineseForm,
     /// Paragraphs (lines typed with Enter) aligned other than [`AddedText::align`], by index;
     /// `None` and paragraphs past the end follow `align` ([`crate::paragraph_align`]).
     pub aligns: Vec<Option<Align>>,
@@ -129,6 +140,7 @@ impl Default for AddedText {
             align: Align::Left,
             aligns: Vec::new(),
             char_spacing: 0.0,
+            chinese: ChineseForm::Simplified,
         }
     }
 }

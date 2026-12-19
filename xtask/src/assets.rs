@@ -36,11 +36,6 @@ pub const ALLOWED_LICENCES: &[&str] = &[
 ];
 
 /// The closed list of Adobe-authored, non-visual technical data (AGENTS.md §1.1): (crate, path).
-/// Storyteller's own brand marks (the ArtCraft name and logos): shipped in the app and docs, but
-/// not licensed for reuse by forks. Allowed only for `kind = "logo"` entries under `docs/brand/`
-/// (AGENTS.md §1.2).
-pub const BRAND_LICENCE: &str = "LicenseRef-Storyteller-Trademark";
-
 pub const ADOBE_DATA_ALLOWED: &[(&str, &str)] = &[("hayro-cmap", "assets/cmaps.brotli"), ("hayro-interpret", "src/font/generated/metrics.rs")];
 
 /// First-party files on that same closed list: generated tables of Adobe-authored non-visual
@@ -246,10 +241,7 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
         if !seen.insert(a.path.clone()) {
             problems.push(format!("{}: listed twice", a.path));
         }
-        let brand = a.licence == BRAND_LICENCE && a.kind == "logo" && a.path.starts_with("docs/brand/");
-        if !brand {
-            licence_ok(&a.path, &a.licence, &mut problems);
-        }
+        licence_ok(&a.path, &a.licence, &mut problems);
         if !root.join(&a.licence_file).is_file() {
             problems.push(format!("{}: licence file {} is missing", a.path, a.licence_file));
         }
@@ -365,7 +357,7 @@ pub fn models(args: &[String]) -> Result<()> {
 
 /// The credits shipped beside the models (their licences require attribution).
 fn models_attribution(m: &Manifest) -> String {
-    let mut s = String::from("PdfCraft's text recognition (Scan & OCR) uses these models, unmodified.\n");
+    let mut s = String::from("PDF Forge's text recognition (Scan & OCR) uses these models, unmodified.\n");
     for f in m.fetched.iter().filter(|f| f.kind == "model") {
         let _ = write!(
             s,
@@ -451,6 +443,7 @@ mod tests {
     fn models_attribution_credits_every_model() {
         let m = load(&root()).unwrap();
         let text = models_attribution(&m);
+        assert!(text.starts_with("PDF Forge's text recognition (Scan & OCR) uses these models, unmodified.\n"), "{}", text);
         let models: Vec<_> = m.fetched.iter().filter(|f| f.kind == "model").collect();
         assert!(!models.is_empty());
         for f in models {
@@ -564,19 +557,14 @@ mod tests {
     }
 
     #[test]
-    fn brand_licence_only_for_brand_logos() {
-        let root = super::root();
-        for (path, kind, pass) in [
-            ("docs/brand/artcraft-mark.svg", "logo", true),
-            ("docs/brand/artcraft-mark.svg", "icon", false),
-            ("assets/icons/mark.svg", "logo", false),
-        ] {
-            let mut a = asset(path, "Storyteller", kind, BRAND_LICENCE);
-            a.licence_file = "docs/brand/LICENSE-brand.txt".into();
-            let m = Manifest { asset: vec![a], ..Default::default() };
-            let p = check(&root, &m, &[], &BTreeSet::new());
-            assert_eq!(p.iter().all(|p| !p.contains("allowlist")), pass, "{path} {kind}: {p:?}");
-        }
+    fn trademark_only_licences_are_rejected() {
+        // A brand mark under a trademark-only licence is not on the allowlist (AGENTS.md §1.2):
+        // the fork's own marks are licensed like the repository, with their terms beside them.
+        let mut a = asset("docs/brand/pdf-forge-mark.png", "wugaxp", "logo", "LicenseRef-Storyteller-Trademark");
+        a.licence_file = "docs/brand/LICENSE-brand.txt".into();
+        let m = Manifest { asset: vec![a], ..Default::default() };
+        let p = check(&super::root(), &m, &[], &BTreeSet::new());
+        assert!(p.iter().any(|p| p.contains("not on the allowlist")), "{p:?}");
     }
 
     #[test]

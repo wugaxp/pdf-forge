@@ -32,11 +32,14 @@ pub(crate) struct MenuRights {
     pub(crate) can_paste: bool,
     /// The document's pages may change (Flatten comments draws into them).
     pub(crate) can_modify: bool,
+    /// The document allows copying: its copy permission covers comment text as it does page text.
+    pub(crate) can_copy: bool,
 }
 
 /// Items of the canvas context menu for the selected comment (or the page).
 /// `deletable`: whether Delete would delete the comment at (page, index) (the engine's
 /// `Document::annotation_deletable`: unlocked, and no locked reply to it).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn context_menu(
     ui: &mut egui::Ui,
     view: &mut DocView,
@@ -45,7 +48,7 @@ pub(crate) fn context_menu(
     prefs: &CommentPrefs,
     rights: MenuRights,
 ) -> Option<CanvasAction> {
-    let MenuRights { allowed, can_paste, can_modify } = rights;
+    let MenuRights { allowed, can_paste, can_modify, can_copy } = rights;
     let mut action = None;
     // Connected lines, a polygon or a cloud being drawn: finish it from the menu, as other
     // editors do (Enter and a double-click finish it too), take the last point back, or stop.
@@ -124,7 +127,8 @@ pub(crate) fn context_menu(
                 action = Some(CanvasAction::Edit(Box::new(Edit::MarkAnnotation { page, index, marked: !marked, author: prefs.author.clone() })));
                 ui.close();
             }
-            if ui.button(tl!("Copy text")).clicked() {
+            // The document's copy permission covers comment text as it does page text.
+            if ui.add_enabled(can_copy, egui::Button::new(tl!("Copy text"))).clicked() {
                 ui.ctx().copy_text(a.contents.clone().unwrap_or_default());
                 ui.close();
             }

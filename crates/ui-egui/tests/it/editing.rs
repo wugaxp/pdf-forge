@@ -859,7 +859,7 @@ impl Drop for TempPdfs {
     }
 }
 
-/// The app with Preferences ▸ Reopen the files that were open when PdfCraft last closed on.
+/// The app with Preferences ▸ Reopen the files that were open when PDF Forge last closed on.
 fn session_harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
@@ -3888,6 +3888,7 @@ fn save_live_shot(h: &mut Harness<'static, PdfCraftApp>, name: &str) {
 /// beside a kept first row leaves the neighbour as its own paragraph on screen.
 #[test]
 fn the_live_editor_groups_a_repeated_step_and_keeps_the_neighbour() {
+    let _gpu = gpu();
     let step = 27.6_f32;
     let repeated = format!(
         "BT /F1 12 Tf 72 700 Td (One) Tj ET BT /F1 12 Tf 72 {} Td (Two) Tj ET BT /F1 12 Tf 72 {} Td (Three) Tj ET",
@@ -3931,6 +3932,7 @@ fn the_live_editor_groups_a_repeated_step_and_keeps_the_neighbour() {
 /// Widening example 1 must not pull the heading into that box or split the paragraph under example 2.
 #[test]
 fn widening_example_one_keeps_the_heading_and_the_next_paragraph() {
+    let _gpu = gpu();
     let body = "BT /F1 14 Tf 72 740 Td (1. Repeated step, no TL. Click Two.) Tj ET \
                 BT /F1 12 Tf 72 700 Td (One) Tj ET \
                 BT /F1 12 Tf 72 672.4 Td (Two) Tj ET \
@@ -4006,6 +4008,7 @@ fn widening_example_one_keeps_the_heading_and_the_next_paragraph() {
 /// The live width handle, after a row was added on top of the neighbour.
 #[test]
 fn resizing_the_live_box_keeps_the_neighbour() {
+    let _gpu = gpu();
     let partial = "BT /F1 12 Tf 14.4 TL 1 0 0 1 72 410 Tm (Alpha first row.) Tj T* (Alpha next row.) Tj ET \
                    BT /F1 12 Tf 14.4 TL 1 0 0 1 72 366.8 Tm (Neighbor stays.) Tj ET";
     let mut h = open_letter("partial.pdf", letter_text(partial));
@@ -9831,6 +9834,7 @@ fn affine_review_resize_uses_press_delta_and_affine_frame() {
 
 #[test]
 fn affine_review_cropped_rotation_preview_matches_saved_corners() {
+    let _gpu = std::env::var_os("PDFCRAFT_AFFINE_SHOTS").is_some().then(gpu);
     let matrix = [70.710678, 70.710678, -70.710678, 70.710678, 170.710678, 100.0];
     for (clip, rotation) in [(None, 0), (Some([100.0, 170.0, 241.421356, 241.421356]), 0), (Some([100.0, 170.0, 241.421356, 241.421356]), 90)] {
         let mut h = affine_review_harness(affine_review_image_fixture(matrix, clip, rotation));

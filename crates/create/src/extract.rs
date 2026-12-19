@@ -53,18 +53,15 @@ pub fn extract_images(doc: &Document, pages: &[usize], min_side: u32) -> ImageEx
 pub(crate) fn extract_images_within(doc: &Document, pages: &[usize], min_side: u32, budget: &mut ImageBudget, max_bytes: usize) -> ImageExport {
     let all = pdfcraft_model::pages(doc);
     let mut out = ImageExport::default();
-    let mut seen = HashSet::new();
+    let (mut visited, mut seen) = (Visited::new(), HashSet::new());
     let mut held = 0usize;
     for &p in pages {
         let Some(page) = all.get(p) else { continue };
         let mut refs = Vec::new();
-        if let Some(res) = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) {
-            collect(doc, &res, 0, &mut HashSet::new(), &mut refs);
+        if let Some(res) = page.dict.get(b"Resources") {
+            collect(doc, res, 0, &mut visited, &mut seen, &mut refs);
         }
         for r in refs {
-            if !seen.insert(r) {
-                continue;
-            }
             let obj = doc.get(r);
             let Object::Stream(s) = &*obj else { continue };
             let (w, h) = (s.dict.int(b"Width").unwrap_or(0), s.dict.int(b"Height").unwrap_or(0));
@@ -100,26 +97,75 @@ pub fn image_file_within(doc: &Document, image: ObjRef, budget: &mut ImageBudget
     }
 }
 
-/// The image XObjects reachable from `res`, through form XObjects, in resource order.
-fn collect(doc: &Document, res: &Dict, depth: usize, forms: &mut HashSet<ObjRef>, out: &mut Vec<ObjRef>) {
+/// Forms, and resource and XObject dictionaries given by reference, gone through so far, each
+/// with the shallowest depth it was read at.
+pub(crate) type Visited = std::collections::HashMap<ObjRef, usize>;
+
+/// Whether `r` is to be gone through at `depth`: never yet, or only deeper. One first met near
+/// the depth limit, where its subtree was cut, is gone through again from a shallower path, so
+/// its images are still found; each is read at most once per depth, so the work stays bounded.
+fn first_at(visited: &mut Visited, r: ObjRef, depth: usize) -> bool {
+    match visited.get(&r) {
+        Some(&d) if d <= depth => false,
+        _ => {
+            visited.insert(r, depth);
+            true
+        }
+    }
+}
+
+/// The image XObjects reachable from resources `res`, through form XObjects, in resource order,
+/// those not in `images` yet, which they join. `visited` holds the forms, and the resource and
+/// XObject dictionaries given by reference, already gone through as shallow, on this page or an
+/// earlier one: all their images are in `images` already. So a dictionary that thousands of
+/// forms share is read once (or once per depth), not once for each, and the work stays bounded
+/// by the file's objects times the depth limit.
+pub(crate) fn collect(doc: &Document, res: &Object, depth: usize, visited: &mut Visited, images: &mut HashSet<ObjRef>, out: &mut Vec<ObjRef>) {
     if depth > 12 {
         return;
     }
-    let Some(xobjects) = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) else { return };
+    let Some(res) = dict_once(doc, res, visited, depth) else { return };
+    let Some(xobjects) = res.get(b"XObject").and_then(|x| dict_once(doc, x, visited, depth)) else { return };
+    #[cfg(test)]
+    XOBJECT_DICTS_READ.with(|n| n.set(n.get() + 1));
     for (_, v) in xobjects.iter() {
         let Some(r) = v.as_ref() else { continue };
+        if images.contains(&r) || visited.get(&r).is_some_and(|&d| d <= depth + 1) {
+            continue;
+        }
         let obj = doc.get(r);
         let Object::Stream(s) = &*obj else { continue };
         match s.dict.name(b"Subtype") {
-            Some(b"Image") => out.push(r),
-            Some(b"Form") if forms.insert(r) => {
-                if let Some(inner) = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) {
-                    collect(doc, &inner, depth + 1, forms, out);
+            Some(b"Image") => {
+                images.insert(r);
+                out.push(r);
+            }
+            Some(b"Form") if first_at(visited, r, depth + 1) => {
+                if let Some(inner) = s.dict.get(b"Resources") {
+                    collect(doc, inner, depth + 1, visited, images, out);
                 }
             }
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// XObject dictionaries [`collect`] went through, for the test that keeps a shared one from
+    /// being read again for each form using it.
+    pub(crate) static XOBJECT_DICTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `value` as a dictionary, unless it is a reference already gone through at `depth` or
+/// shallower ([`first_at`]).
+fn dict_once(doc: &Document, value: &Object, visited: &mut Visited, depth: usize) -> Option<Dict> {
+    if let Some(r) = value.as_ref()
+        && !first_at(visited, r, depth)
+    {
+        return None;
+    }
+    doc.resolve(value).as_dict().cloned()
 }
 
 fn filters(s: &Stream) -> Vec<Vec<u8>> {
@@ -136,8 +182,26 @@ fn filters(s: &Stream) -> Vec<Vec<u8>> {
 /// through its decoder too, behind other filters as well, a JBIG2 image with its `/JBIG2Globals`.
 /// A JBIG2 page has to be the image's size, which the caller checked against the export's limit,
 /// before the page is decoded.
-fn decoded(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<Vec<u8>, String> {
-    budget.decode(doc, s, MAX_DECODED).map_err(|e| e.to_string())
+///
+/// No stage may produce more than [`allowance`] gives for an image of `w` × `h` with `n`
+/// components of `bpc` bits: what is past the samples is never read, so a few KB of Flate can't
+/// ask for a gigabyte for an image of one pixel.
+fn decoded(doc: &Document, s: &Stream, (w, h, n, bpc): (usize, usize, usize, usize), budget: &mut ImageBudget) -> Result<Vec<u8>, String> {
+    let max = allowance(s, w, h, n, bpc).ok_or("the image is too large to export")?;
+    budget.decode(doc, s, max).map_err(|e| e.to_string())
+}
+
+/// How far image `s` of `w` × `h` with `n` components of `bpc` bits is decoded, as Optimize and
+/// redaction allow: up to three bytes a sample byte and a PNG predictor's byte a row (ASCIIHex text
+/// under Flate, its digits spaced), or, for a fax image, the code its decoder reads, at most about a
+/// byte a pixel and each row's end. More can only be a decompression bomb. Never less than the
+/// stream's own bytes, which are in memory already, nor more than [`MAX_DECODED`].
+fn allowance(s: &Stream, w: usize, h: usize, n: usize, bpc: usize) -> Option<usize> {
+    let max = match s.filters().last() {
+        Some((pdfcraft_filters::Filter::CcittFax, _)) => w.checked_mul(h)?.checked_add(h.checked_mul(4)?)?,
+        _ => w.checked_mul(n)?.checked_mul(bpc)?.div_ceil(8).checked_mul(h)?.checked_add(h)?.checked_mul(3)?,
+    };
+    Some(max.checked_add(4096)?.max(s.raw.len()).min(MAX_DECODED))
 }
 
 /// The file for one image: its JPEG data as is, or a PNG. An image with transparency (a soft
@@ -199,7 +263,6 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
         space = decoded;
         (samples, 8)
     } else {
-        let data = decoded(doc, s, budget)?;
         let bpc = if mask { 1 } else { s.dict.int(b"BitsPerComponent").unwrap_or(8) };
         let bpc = match bpc {
             1 => 1,
@@ -209,6 +272,7 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
             16 => 16,
             other => return Err(format!("{other} bits per component isn't supported")),
         };
+        let data = decoded(doc, s, (w, h, space.components(), bpc), budget)?;
         (unpack(&data, w, h, space.components(), bpc).ok_or("the image data is shorter than its size says")?, bpc)
     };
     let n = space.components();
@@ -297,9 +361,14 @@ thread_local! {
 }
 
 /// The size a JPEG's header gives, which is what decoding it goes by, whatever its dictionary
-/// says: an image of one pixel can hold a header of 500 megapixels.
+/// says: an image of one pixel can hold a header of 500 megapixels. `None`, as for a JPEG that
+/// can't be read, when its metadata would take the decoder quadratic time
+/// ([`decodable_metadata`](crate::upright_image::decodable_metadata)).
 fn jpeg_size(data: &[u8]) -> Option<(usize, usize)> {
     use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
+    if !crate::upright_image::decodable_metadata(data) {
+        return None;
+    }
     let options = DecoderOptions::default().set_strict_mode(false).set_max_width(usize::from(u16::MAX)).set_max_height(usize::from(u16::MAX));
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
     dec.decode_headers().ok()?;
@@ -335,6 +404,15 @@ fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize) -> Option<(Vec<u
 /// a decoder converting to RGB inverts them, with YCCK converted to CMYK.
 fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    // Past the decoder's metadata bound, decode the image without its Extended XMP chunks
+    // rather than not at all: written out as stored, a CMYK JPEG shows inverted colours.
+    let stripped;
+    let data = if crate::upright_image::decodable_metadata(data) {
+        data
+    } else {
+        stripped = crate::upright_image::without_extended_xmp(data);
+        &stripped[..]
+    };
     let options = DecoderOptions::default().set_strict_mode(false).set_max_width(usize::from(u16::MAX)).set_max_height(usize::from(u16::MAX));
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
     dec.decode_headers().ok()?;
@@ -567,7 +645,7 @@ fn gray_plane(doc: &Document, m: &Stream, w: usize, h: usize, budget: &mut Image
                 _ => return None,
             };
             let max = (1u32 << bpc.min(8)) - 1;
-            unpack(&decoded(doc, m, budget).ok()?, mw, mh, 1, bpc)?.into_iter().map(|v| (v as u32 * 255 / max) as u8).collect()
+            unpack(&decoded(doc, m, (mw, mh, 1, bpc), budget).ok()?, mw, mh, 1, bpc)?.into_iter().map(|v| (v as u32 * 255 / max) as u8).collect()
         }
     };
     if let Some([lo, hi]) = decode(doc, m, 1).and_then(|pairs| pairs.first().copied()) {
