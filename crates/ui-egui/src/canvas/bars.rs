@@ -170,7 +170,8 @@ pub(super) fn notices(
         Some((
             IconId::new("triangle-alert"),
             Tone::Warn,
-            crate::i18n::t_brand("This is a dynamic XFA form, which PDF Forge can't display yet. What you see is the file's placeholder page."),
+            crate::i18n::t_brand("This is a dynamic XFA form, which PDF Forge can't display yet. What you see is the file's placeholder page.")
+                .to_string(),
             false,
         ))
     } else if info.xfa == Some(pdfcraft_render::Xfa::Static) {

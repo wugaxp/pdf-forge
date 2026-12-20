@@ -243,7 +243,7 @@ pub fn has_status_layers(doc: &Document, signatures: &[SignatureInfo]) -> bool {
 /// A signed field. A document timestamp has no field of its own, and its name could be a real
 /// field's.
 fn drawable(sig: &SignatureInfo) -> bool {
-    sig.signed && !sig.doc_timestamp
+    sig.signed && !sig.doc_timestamp && !sig.fieldless
 }
 
 /// What one call has drawn. A copy depends only on its original and the state drawn into it, so
@@ -856,6 +856,7 @@ mod tests {
     fn sig(field: &str, status: Status) -> SignatureInfo {
         SignatureInfo {
             field: field.into(),
+            fieldless: false,
             signed: true,
             page: Some(0),
             rect: Some([200.0, 600.0, 400.0, 720.0]),

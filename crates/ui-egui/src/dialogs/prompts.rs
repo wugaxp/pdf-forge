@@ -212,7 +212,11 @@ impl PdfCraftApp {
             self.prompts.lock_signatures = None;
             match result {
                 DialogResult::Ok(answer) => super::signature::finish_lock(ctx, self, answer),
-                _ => self.pending_lock = None,
+                _ => {
+                    if let Some(pending) = self.pending_lock.take() {
+                        pending.cancel(self, ctx);
+                    }
+                }
             }
         }
         if let Some(dialog) = self.prompts.delete_pages {

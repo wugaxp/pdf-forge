@@ -224,6 +224,8 @@ impl Session {
     /// replies: what Copy puts on the clipboard; [`Edit::PasteComments`] takes it back in.
     pub fn export_comments(&self, id: DocId, which: &[(usize, usize)]) -> Result<String, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        // Table 22, bit 5: comment text is copied out like any other document text.
+        doc.check_copying()?;
         let cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
             None => {

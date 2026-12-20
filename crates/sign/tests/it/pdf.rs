@@ -508,20 +508,57 @@ fn a_signature_field_without_a_name_is_still_listed() {
     );
 }
 
-/// A certification signature only the catalog's `/Perms /DocMDP` names — no field holds it any
-/// more — is listed and read as a certification all the same (ISO 32000-2 §12.8.2.2).
+/// A signed file whose certification is named only by the catalog's `/Perms /DocMDP`, with no
+/// signature field in the form (ISO 32000-2 §12.8.2.2).
+fn fieldless_certified(p: u8, id: &DigitalId) -> Vec<u8> {
+    const RESERVE: usize = 2048;
+    let contents = format!("/Contents <{}>", "0".repeat(RESERVE * 2));
+    let br = "0 0000000000 0000000000 0000000000";
+    let sig = format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /ByteRange [{br}] {contents} /Reference [<< /Type /SigRef /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /P {p} /V 1.2 >> >>] >>"
+    );
+    let objs: [&[u8]; 6] = [
+        b"<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 6 0 R >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [] /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length 44 >>\nstream\nBT /F1 14 Tf 20 250 Td (Contract text) Tj ET\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        sig.as_bytes(),
+    ];
+    let mut bytes = write_pdf(&objs);
+    let br_at = bytes.windows(br.len()).position(|w| w == br.as_bytes()).expect("ByteRange placeholder");
+    let contents_at = bytes.windows(11).position(|w| w == b"/Contents <").expect("Contents placeholder") + 10;
+    let end = contents_at + RESERVE * 2 + 2;
+    let text = format!("0 {:010} {:010} {:010}", contents_at, end, bytes.len() - end);
+    assert_eq!(text.len(), br.len());
+    bytes[br_at..br_at + text.len()].copy_from_slice(text.as_bytes());
+    let alg = id.key.preferred_digest();
+    let digest = alg.digest(&[&bytes[..contents_at], &bytes[end..]]);
+    let cms = pdfcraft_sign::cms::sign_detached(&id.key, &id.certificate, &id.chain, alg, &digest).expect("signs");
+    assert!(cms.len() <= RESERVE, "signature fits its placeholder");
+    let hex: Vec<u8> = cms.iter().flat_map(|b| format!("{b:02X}").into_bytes()).collect();
+    bytes[contents_at + 1..contents_at + 1 + hex.len()].copy_from_slice(&hex);
+    bytes
+}
+
+/// A certification signature named only by the catalog's `/Perms /DocMDP` (no field holds it) is
+/// listed and read as a certification all the same, and a later revision is judged under the
+/// permissions the signed revision names (ISO 32000-2 §12.8.2.2).
 #[test]
 fn a_certification_signature_is_found_in_perms_without_a_field() {
     let id = pkcs12::open(&data("ec-p256.p12"), "test").unwrap();
-    let signed = pdfcraft_sign::sign(&open(&fixture()), &id, &SignOptions { certify: Some(2), ..opts() }).unwrap();
-    let dropped = edit_after(&signed, |doc| {
-        let mut af = pdfcraft_cos::Dict::new();
-        af.set(b"SigFlags".to_vec(), Object::Int(3));
-        doc.update_dict(doc.root().unwrap(), |c| c.set(b"AcroForm".to_vec(), Object::Dict(af))).unwrap();
-    });
-    let sigs = signatures(&open(&dropped), &dropped, &TrustStore::default());
+    let signed = fieldless_certified(2, &id);
+    let sigs = signatures(&open(&signed), &signed, &TrustStore::default());
     let c = sigs.iter().find(|s| s.field == "Certification").expect("the certification is listed");
-    assert!(c.signed && c.certify == Some(2), "{sigs:?}");
+    assert!(c.signed && c.certify == Some(2) && c.fieldless, "{sigs:?}");
+    // A revision appended after it is judged under the permissions the signed revision's
+    // `/Perms /DocMDP` names: a P=3 certification permits a comment, not "unreadable".
+    let trust = TrustStore { certs: vec![id.certificate.clone()] };
+    let signed3 = fieldless_certified(3, &id);
+    let commented = edit_after(&signed3, add_comment);
+    let c = signatures(&open(&commented), &commented, &trust).into_iter().find(|s| s.field == "Certification").expect("listed");
+    assert_eq!((c.status, c.certify), (Status::Valid, Some(3)), "{:?}", c.details);
+    assert_eq!(c.modification, Modification::Allowed(vec![kind::COMMENTS]));
 }
 
 /// A `/DocMDP` transform whose `/P` cannot be read fails closed to the most restrictive level,

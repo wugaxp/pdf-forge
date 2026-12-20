@@ -33,7 +33,7 @@ const MAX_UNBOUND_CANDIDATES: usize = 4;
 
 /// Validate one signature dictionary.
 pub fn validate(doc: &Document, bytes: &[u8], trust: &TrustStore, field: &str) -> Option<SignatureInfo> {
-    list(doc, bytes, trust).into_iter().find(|s| s.field == field)
+    list(doc, bytes, trust).into_iter().find(|s| !s.fieldless && s.field == field)
 }
 
 pub(super) fn unhex(s: &[u8]) -> Option<Vec<u8>> {
@@ -184,7 +184,10 @@ fn find_sig_in_revision(rev: &Document, field: Option<&Field>, stamp_ref: Option
     } else if let Some(r) = stamp_ref {
         rev.try_get(r.num).ok().and_then(|o| o.as_dict().cloned()).filter(is_doc_timestamp)
     } else {
-        None
+        // A certification signature the catalog's `/Perms /DocMDP` names, outside the field tree:
+        // the signed revision's own `/Perms` names the value being checked. The caller compares
+        // the byte ranges, so a revision naming another signature is refused there.
+        perms_certification(rev).map(|(_, v)| v)
     }
 }
 
@@ -474,6 +477,22 @@ fn finish_validation(context: SignatureValidation<'_>, verified: VerifiedSignatu
                         Modification::Disallowed(kinds)
                     }
                     m => m,
+                }
+            }
+            // A certification named only by `/Perms /DocMDP` (no field ends the revision): the
+            // signed revision's `/Perms` names the signature whose byte range ends it, and its
+            // permissions are the ones later revisions are judged by. It locks no fields. A
+            // `/Perms` naming a value that does not end this revision proves nothing, so it is
+            // judged like any unmatched revision.
+            (Some(old), None) => {
+                let ending = perms_certification(&old)
+                    .filter(|(_, v)| nums(&old, v, b"ByteRange").is_some_and(|b| b.len() == 4 && b[2] + b[3] == covered as f64));
+                if let Some((_, v)) = ending {
+                    set_certification(&old, &v, info);
+                    locks = Locked::Kept;
+                    classify_changes(doc, Some(old), info.certify)
+                } else {
+                    classify_changes(doc, None, info.certify)
                 }
             }
             _ => classify_changes(doc, None, info.certify),

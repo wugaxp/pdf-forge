@@ -239,7 +239,11 @@ fn search_rows(ui: &mut Ui, d: &mut SearchDraft, import: &mut bool) {
             let line = match outcome {
                 SearchOutcome::Marked(0) => tl!("No matches.").to_string(),
                 SearchOutcome::Marked(n) => crate::i18n::fmt(tl!("{n} match(es) marked for redaction."), &[("n", &n.to_string())]),
+                SearchOutcome::Truncated(n) => {
+                    crate::i18n::fmt(tl!("{n} match(es) marked for redaction; later matches were left unmarked."), &[("n", &n.to_string())])
+                }
                 SearchOutcome::DocumentChanged => tl!("The document changed while searching, so nothing was marked. Search again.").to_string(),
+                SearchOutcome::Failed => tl!("The matches could not be marked for redaction.").to_string(),
             };
             Text::new(line).show(ui);
         }

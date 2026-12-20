@@ -480,6 +480,13 @@ pub struct JsRunner {
     last_snapshot: Option<std::sync::Arc<Vec<pdfcraft_js::FieldState>>>,
 }
 
+/// Whether XFA's own layout owns `doc`'s form: the PDF container's AcroForm scripts stay off
+/// then, and its own scripts run instead. Packets alone are not enough: static XFA and an
+/// unlaid-out shell keep their scripts (as [`JsRunner::new`] decides).
+fn xfa_owns_form(doc: &crate::Document) -> bool {
+    doc.info.xfa.is_some() && doc.editor.as_ref().is_some_and(|e| pdfcraft_xfa::existing_layout(&e.cos).is_some())
+}
+
 impl JsRunner {
     pub(crate) fn invalidate_field_snapshots(&mut self) {
         self.snapshot_fields.clear();
@@ -998,7 +1005,7 @@ impl Session {
             return Ok(false);
         }
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
-        if doc.info.xfa.is_some() {
+        if xfa_owns_form(doc) {
             return Ok(false);
         }
         let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Ok(false) };
@@ -1123,7 +1130,7 @@ impl Session {
         if self.js_off {
             return;
         }
-        let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return };
+        let Some(doc) = self.get(id).filter(|d| !xfa_owns_form(d)) else { return };
         let has_document_scripts = !doc.document_scripts().is_empty();
         let opens =
             doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, pdfcraft_forms::DocumentTrigger::Open)).unwrap_or_default();
@@ -1155,7 +1162,7 @@ impl Session {
         if self.js_off {
             return JsOutput::default();
         }
-        let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return JsOutput::default() };
+        let Some(doc) = self.get(id).filter(|d| !xfa_owns_form(d)) else { return JsOutput::default() };
         let scripts = doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, event.trigger())).unwrap_or_default();
         self.run_actions(id, event, &scripts)
     }

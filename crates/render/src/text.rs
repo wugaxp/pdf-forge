@@ -772,10 +772,12 @@ mod device;
 mod layout;
 mod order;
 
+#[cfg(test)]
+pub(crate) use device::extract_page;
+pub(crate) use device::extract_page_filtered;
 use device::{CELL_GAP, WORD_GAP};
 #[cfg(test)]
 use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_letters};
-pub(crate) use device::{extract_page, extract_page_filtered};
 pub use layout::layout;
 #[cfg(test)]
 use layout::{from_upright, to_upright};

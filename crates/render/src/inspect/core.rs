@@ -1,5 +1,5 @@
 use super::annotations::{FieldWalk, MAX_LINK_ATTACHMENT_TEXT_BYTES};
-use super::model::{Attachment, AttachmentSource, PageInfo, Portfolio, PortfolioView, Xfa};
+use super::model::{Attachment, AttachmentSource, Link, PageInfo, Portfolio, PortfolioView, Xfa};
 use super::navigation::text_string;
 use super::{
     Arc, AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, LazyStructure, LoadOptions, Object, ObjectId, OnceCell, OpenError,
@@ -93,6 +93,22 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
         info.warnings.push(UNLINKED_UPDATE.into());
     }
     Ok(info)
+}
+
+/// The document's link annotations, as [`inspect`] lists them: page, `/Annots` index, rectangle,
+/// quadrilaterals and target, in page order. Used after a comment edit moved `/Annots` positions,
+/// without reading the rest of the document. Never panics; an unreadable document lists no links.
+pub fn inspect_links(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Vec<Link> {
+    let read = catch_unwind(AssertUnwindSafe(|| {
+        let lazy = LazyStructure::new(bytes.clone(), password).ok().and_then(|doc| {
+            if doc.failed() {
+                return None;
+            }
+            Some(Inspector::new(&doc).links())
+        });
+        lazy.or_else(|| Document::load_mem_with_options(&bytes, load_options(password)).ok().map(|doc| Inspector::new(&doc).links()))
+    }));
+    read.ok().flatten().unwrap_or_default()
 }
 
 /// The warning for a file whose pages were found by rebuilding its cross-reference data because its
@@ -217,10 +233,7 @@ impl<'a> Inspector<'a> {
             Ok(notes) => info.warnings.extend(notes.into_iter().map(|note| format!("Page labels: {note}."))),
             Err(reason) => info.warnings.push(format!("Page labels were skipped: {reason}; using physical page numbers.")),
         }
-        info.uri_base = catalog.get(b"URI").ok().and_then(|o| self.dict(o)).and_then(|d| match d.get(b"Base").map(|o| self.resolve(o)) {
-            Ok(Object::String(bytes, _)) if bytes.len() <= crate::MAX_URI_BASE_BYTES => std::str::from_utf8(bytes).ok().map(str::to_owned),
-            _ => None,
-        });
+        info.uri_base = self.uri_base();
         let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
         if let Some(first) = catalog.get(b"Outlines").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(b"First").ok()) {
             (info.outline, info.outline_more) = self.outline_window(first, &mut text_budget);
@@ -356,6 +369,16 @@ impl<'a> Inspector<'a> {
             _ => None,
         };
         Portfolio { initial, view }
+    }
+
+    /// The catalog's `/URI /Base` (ISO 32000-2 Table 211), when it is a string of at most
+    /// [`crate::MAX_URI_BASE_BYTES`].
+    pub(super) fn uri_base(&self) -> Option<String> {
+        let catalog = self.doc.catalog().ok()?;
+        catalog.get(b"URI").ok().and_then(|o| self.dict(o)).and_then(|d| match d.get(b"Base").map(|o| self.resolve(o)) {
+            Ok(Object::String(bytes, _)) if bytes.len() <= crate::MAX_URI_BASE_BYTES => std::str::from_utf8(bytes).ok().map(str::to_owned),
+            _ => None,
+        })
     }
 
     /// The object a reference points at, or `o` itself for a direct object or a broken reference.

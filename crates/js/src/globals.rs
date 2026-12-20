@@ -3,7 +3,7 @@ use super::document::{
     submit_form, template_object,
 };
 use super::format::{printd, printf, printx, scand};
-use super::host::{arg, error, function, host, s, strings, text, text_line};
+use super::host::{arg, error, function, host, s, strings, text, text_line, text_with_budget};
 use super::model::{DISPLAY_HIDDEN, DISPLAY_NO_PRINT, DISPLAY_NO_VIEW, DISPLAY_VISIBLE, Event, Panel, Request};
 use super::{
     Arc, Attribute, Context, JsArray, JsObject, JsResult, JsString, JsValue, Message, MessageButtons, MessageIcon, NativeFunction, ObjectInitializer,
@@ -373,12 +373,21 @@ fn calculate_now(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
                 continue;
             }
             let value = object.get(js_string!("value"), ctx)?;
-            let value = text(&value, ctx)?;
+            let value = text_with_budget(&value, ctx, crate::xfa::MAX_PAYLOAD, "field value exceeds the text limit")?;
             let shared = host(ctx)?;
             let mut h = shared.borrow_mut();
             if index < h.fields.len() {
+                // Charged as a field setter charges it: a calculation writes to the same budget.
+                let vals = super::host::value_for(h.fields[index].kind, vec![value]);
+                let new_bytes = super::host::text_bytes(&vals);
+                let freed = super::host::text_bytes(&h.fields[index].value);
+                let total = h.retained.saturating_sub(freed).saturating_add(new_bytes);
+                if total > crate::xfa::MAX_PAYLOAD {
+                    return Err(error(format!("the fields' values and colours hold more than {} bytes of text", crate::xfa::MAX_PAYLOAD)));
+                }
+                h.retained = total;
                 let target = Arc::make_mut(&mut h.fields).get_mut(index).ok_or_else(|| error("the field is no longer available"))?;
-                super::host::set_value(target, vec![value]);
+                super::host::set_value(target, vals);
                 h.changed.insert(index);
                 h.formatted.insert(index);
             }

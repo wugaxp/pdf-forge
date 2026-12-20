@@ -10271,7 +10271,7 @@ fn mincho_substitute_covers_half_width_katakana() {
         character_collection: Some(CharacterCollection { family: CidFamily::AdobeJapan1, supplement: 2 }),
         ..FallbackFontQuery::default()
     });
-    let Some((data, index)) = super::japanese_fallback(&query) else {
+    let Some((data, index)) = super::cjk_fallback(&query) else {
         eprintln!("built without craft-fonts (CRAFT_FONTS_DIR unset): no Japanese face to check");
         return;
     };
@@ -11058,11 +11058,11 @@ mod gbk_glyphs;
 
 /// Chinese and Korean CID fonts that aren't embedded (Adobe-CNS1 `MSung-Light`, Adobe-GB1
 /// `STSong-Light`, Adobe-Korea1 `HYGoThic-Medium`; Acrobat also writes Japanese `KozGoPr6N`
-/// text boxes without the font) drew nothing, because craft-fonts has only Japanese faces.
-/// They now draw in a face already installed on the machine, read at runtime. A machine
-/// without such a face draws nothing, as before, so each check is skipped there.
+/// text boxes without the font) draw with a bundled craft-fonts face when the build has one,
+/// and otherwise in a face already installed on the machine, read at runtime (viewer only).
+/// A build without either draws nothing, as before, so each check is skipped there.
 #[test]
-fn non_embedded_chinese_and_korean_cid_fonts_draw_with_an_installed_face() {
+fn non_embedded_chinese_and_korean_cid_fonts_draw_with_system_or_bundled_faces() {
     use hayro::hayro_interpret::font::FallbackFontQuery;
     use hayro::hayro_interpret::hayro_cmap::CharacterCollection;
     // (base font, collection, ordering, encoding, encoded text, descendant subtype)
@@ -11087,8 +11087,9 @@ fn non_embedded_chinese_and_korean_cid_fonts_draw_with_an_installed_face() {
             character_collection: Some(CharacterCollection { family, supplement: 2 }),
             ..FallbackFontQuery::default()
         });
-        if super::system_fallback(&query).is_none() {
-            eprintln!("no installed face for {base_font} (or PDFCRAFT_SYSTEM_FONTS=0): skipped");
+        let bundled = super::cjk_fallback(&query).is_some();
+        if !bundled && super::system_fallback(&query).is_none() {
+            eprintln!("no installed or bundled face for {base_font} (or PDFCRAFT_SYSTEM_FONTS=0): skipped");
             continue;
         }
         let content = format!("BT /F1 40 Tf 5 15 Td <{code}> Tj ET");
@@ -11118,10 +11119,15 @@ trailer << /Root 1 0 R >>
         // Two to four glyphs at 40 pt cover several hundred dark pixels; a blank run has none.
         let shown = ink(RenderConfig { system_fonts: true, ..RenderConfig::default() });
         assert!(shown > 300, "{base_font}: the text is drawn ({shown} dark pixels)");
-        // Off by default: exports, printing and OCR render without an installed font, so
-        // nothing drawn with one can be saved (licences.md; docs/development.md "Fonts and attribution").
+        // A bundled craft-fonts face draws in exports, printing and OCR; an installed-only face
+        // does not (export renders without system fonts: licences.md; docs/development.md
+        // "Fonts and attribution").
         let saved = ink(RenderConfig::default());
-        assert!(saved < 50, "{base_font}: not drawn without system_fonts ({saved} dark pixels)");
+        if bundled {
+            assert!(saved > 300, "{base_font}: drawn with the bundled face without system_fonts ({saved} dark pixels)");
+        } else {
+            assert!(saved < 50, "{base_font}: not drawn without system_fonts ({saved} dark pixels)");
+        }
         if encoding == "GBK-EUC-H" {
             #[cfg(target_os = "windows")]
             gbk_glyphs::assert_expected_glyphs(&pdf, base_font);

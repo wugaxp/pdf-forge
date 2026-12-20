@@ -16,7 +16,7 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let Some(editor) = doc.editor.as_ref() else { return Ok(doc.bytes.clone()) };
         let on_saved = Arc::ptr_eq(editor.cos.bytes(), &editor.saved);
-        if !editor.cos.is_modified() && on_saved && (!editor.cos.reconstructed() || doc.is_signed()) {
+        if (!editor.cos.is_modified() || editor.password_restore_only()) && on_saved && (!editor.cos.reconstructed() || doc.is_signed()) {
             return Ok(editor.saved.clone());
         }
         // What the user removed again before saving (a cleared redaction mark) stays out of the file.
@@ -80,18 +80,27 @@ impl Session {
             // An incremental save keeps the old byte prefix and its object identities. A
             // rewrite can reuse the same numbers for unrelated fields and icons.
             let preserves_objects = bytes.starts_with(editor.saved.as_slice()) || bytes.starts_with(editor.cos.bytes().as_slice());
-            let reopened =
+            // Reopen and restore the kept Password values on temporaries first: a failure leaves
+            // the document as it was, untouched by half a save.
+            let mut reopened =
                 pdfcraft_cos::Document::open_with_password(bytes.clone(), keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
+            let before_restore = overlay_snapshot(&reopened);
+            pdfcraft_forms::restore_password_values(&mut reopened, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
+            if !typed.is_empty() && doc.info.xfa.is_some() {
+                let mut datasets = None;
+                let _ = xfa_sync_datasets(&mut reopened, doc.xfa_template.as_deref(), &mut datasets);
+            }
+            // Remember what the in-memory restore changed, with the value each object got: the
+            // document is still the saved file until something else changes, and the working
+            // bytes stay the saved file's (Password values never enter them).
+            let password_restore =
+                overlay_snapshot(&reopened).into_iter().filter(|(n, v)| !before_restore.iter().any(|(b, bv)| b == n && bv == v)).collect();
             if !preserves_objects {
                 renumbered = true;
                 crate::js::replace_runtime(&mut doc.js_runtime);
             }
             editor.cos = reopened;
-            pdfcraft_forms::restore_password_values(&mut editor.cos, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
-            if !typed.is_empty() && doc.info.xfa.is_some() {
-                let mut datasets = None;
-                let _ = xfa_sync_datasets(&mut editor.cos, doc.xfa_template.as_deref(), &mut datasets);
-            }
+            editor.password_restore = password_restore;
             editor.saved = bytes;
             editor.saved_keys = keys;
             editor.unsaved_file = false;
@@ -164,6 +173,7 @@ impl Session {
             .find_map(|k| pdfcraft_cos::Document::open_with_password(base.clone(), k.reopen.as_deref()).ok().map(|c| (c, k)))
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
         editor.cos = cos;
+        editor.password_restore.clear();
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();
@@ -171,6 +181,11 @@ impl Session {
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.
         doc.xfa_exited.clear();
+        // The XFA form's state starts over as on opening: its layout and template are read from
+        // the restored file again, and scripts a runaway had turned off run again.
+        doc.xfa = None;
+        doc.xfa_template = None;
+        doc.xfa_scripts_off = false;
         doc.generation += 1;
         Self::refresh(doc).inspect_err(|_| Self::show_released(doc))?;
         // Reverting reopens the saved file, in a fresh realm: its opening scripts run again,
@@ -448,6 +463,11 @@ fn draws_text(cos: &pdfcraft_cos::Document, widget: &pdfcraft_cos::Dict) -> bool
     let normal = ap.as_deref().and_then(|ap| ap.as_dict()).and_then(|ap| ap.get(b"N")).map(|n| cos.resolve(n));
     let Some(pdfcraft_cos::Object::Stream(s)) = normal.as_deref() else { return false };
     stream_draws_text(cos, s, &mut 16)
+}
+
+/// Each changed object of `cos`, with its current value: what the in-memory restore changed.
+fn overlay_snapshot(cos: &pdfcraft_cos::Document) -> Vec<(u32, pdfcraft_cos::Object)> {
+    cos.modified_objects().into_iter().map(|n| (n, (*cos.get(pdfcraft_cos::ObjRef::new(n, cos.generation(n)))).clone())).collect()
 }
 
 /// Whether the form stream `s` shows text, following `Do` into its form XObjects. `budget` caps

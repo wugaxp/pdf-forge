@@ -214,6 +214,12 @@ pub trait Recognizer: Send + Sync {
     fn languages(&self) -> Vec<(String, String)>;
     /// Read the words in `image`, in reading order.
     fn recognize(&self, image: &OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError>;
+    /// [`recognize`](Self::recognize) lending the image mutably so an engine that must encode the
+    /// pixels into a file (Tesseract writes a PNG) can move the buffer into its encoder and back
+    /// instead of copying it. The image is unchanged on return; the default calls `recognize`.
+    fn recognize_owned(&self, image: &mut OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
+        self.recognize(image, options)
+    }
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the

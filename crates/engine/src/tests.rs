@@ -88,6 +88,24 @@ fn docmdp_levels_bound_the_edits_they_allow() {
     assert!(!certification_allows(&annotate, 2), "P=2 does not permit annotations");
     assert!(certification_allows(&annotate, 3), "P=3 permits annotations");
     assert!(!certification_allows(&rotate, 3), "P=3 still does not permit page changes");
+    // Form filling covers image fields and XFA events, as the permission table's fill_forms class does.
+    let picture = Edit::SetFieldImage { name: "photo".into(), image: Arc::new(Vec::new()) };
+    let xfa = Edit::XfaEvent { som: "form1[0]".into(), activity: "click".into() };
+    assert!(certification_allows(&picture, 2) && !certification_allows(&picture, 1));
+    assert!(certification_allows(&xfa, 2) && !certification_allows(&xfa, 1));
+    // Annotations cover every annotate-class edit, not only the common ones.
+    let annotate_only: Vec<Edit> = vec![
+        Edit::PasteComments { xfdf: String::new(), page: 0, offset: None },
+        Edit::SetAnnotationPopup { page: 0, index: 0, rect: None, open: Some(true) },
+        Edit::PartOpacity { page: 0, index: 0, fill: Some(0.5), text: None },
+        Edit::BorderColorAnnotation { page: 0, index: 0, color: None },
+        Edit::BorderShapeAnnotation { page: 0, index: 0, shape: Default::default() },
+        Edit::AddModel3d { page: 0, rect: [0.0; 4], model: Arc::new(Vec::new()), poster: None, activation: Default::default(), name: "model".into() },
+    ];
+    for edit in &annotate_only {
+        assert!(!certification_allows(edit, 2), "P=2 does not permit {:?}", edit.label());
+        assert!(certification_allows(edit, 3), "P=3 permits {:?}", edit.label());
+    }
 }
 
 #[test]
@@ -716,10 +734,10 @@ fn edits_update_view_data_and_mark_dirty() {
 }
 
 /// A font of an Adobe CJK collection that a PDF does not embed is drawn with an installed face on
-/// the viewer's pool only. An export of the same page, which can be saved, has nothing drawn with
-/// an installed font (licences.md; docs/development.md "Fonts and attribution"). Skipped where no such face is installed.
+/// the viewer's pool only; a bundled craft-fonts face draws in the viewer and in exports alike
+/// (licences.md; docs/development.md "Fonts and attribution"). Skipped where no face is available.
 #[test]
-fn installed_cjk_fonts_draw_in_the_viewer_but_not_in_an_export() {
+fn installed_cjk_fonts_draw_in_the_viewer_and_bundled_ones_in_exports() {
     let content = "BT /F1 40 Tf 5 15 Td <7E419AD45B57> Tj ET";
     let pdf = format!(
         "%PDF-1.7
@@ -767,7 +785,11 @@ trailer << /Root 1 0 R >>
     assert!(inked(&viewer.rgba) > 300, "the viewer's pool draws it with the installed face ({} dark pixels)", inked(&viewer.rgba));
     let png = export::Exporter::new(doc).png(0, 72.0).unwrap();
     let exported = image::load_from_memory(&png).unwrap().into_rgba8();
-    assert!(inked(exported.as_raw()) < 50, "an export draws nothing with an installed font ({} dark pixels)", inked(exported.as_raw()));
+    if pdfcraft_fonts::document_traditional_chinese_font().or_else(pdfcraft_fonts::document_chinese_font).is_some() {
+        assert!(inked(exported.as_raw()) > 300, "a bundled Chinese face is embedded in the export too ({} dark pixels)", inked(exported.as_raw()));
+    } else {
+        assert!(inked(exported.as_raw()) < 50, "an export draws nothing with only an installed font ({} dark pixels)", inked(exported.as_raw()));
+    }
 
     // Reload rebuilds the pool when retaining a view preference. That path must keep
     // the display-only fallback too; otherwise Chinese disappears after a file refresh.
@@ -1997,6 +2019,10 @@ fn copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner() {
     assert_eq!(s.mark_differences(id, oid).map(|_| ()), refused());
     // The comment summary copies comment text out like the exports do.
     assert_eq!(s.summarize_comments(id, SummarySort::Page).map(|_| ()), refused());
+    // Copying comments out as XFDF copies document text too, and the command is disabled.
+    assert_eq!(s.export_comments(id, &[]).map(|_| ()), refused());
+    assert!(!enabled(&s, id, "comment.copy"), "comment.copy is disabled when copying is withheld");
+    assert!(enabled(&s, oid, "comment.copy"));
     // Unencrypted documents allow everything.
     let (s, plain) = session_with(1);
     assert!(s.get(plain).unwrap().check_copying().is_ok() && extracting.iter().all(|c| enabled(&s, plain, c)));
@@ -3262,11 +3288,22 @@ fn a_typed_password_value_survives_save_and_mark_saved() {
     let id = s.open("form.pdf", None, Arc::new(fixture.into_bytes()), None).unwrap();
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("hunter2".into()) }).unwrap();
     let saved = s.save_bytes(id).unwrap();
-    s.mark_saved(id, saved, Some("saved.pdf".into())).unwrap();
+    s.mark_saved(id, saved.clone(), Some("saved.pdf".into())).unwrap();
     let value = |s: &Session| s.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap().value.clone();
     assert_eq!(value(&s), ["hunter2"], "the open document keeps the value after Save");
     assert!(!s.get(id).unwrap().dirty, "restoring it is not an unsaved change");
-    assert!(!appears_in_pdf(&s.save_bytes(id).unwrap(), "hunter2"), "the next save still omits it");
+    assert!(!appears_in_pdf(&s.get(id).unwrap().bytes, "hunter2"), "the working bytes stay the saved file's");
+    assert!(appears_in_pdf(&s.get(id).unwrap().display, "hunter2"), "but the displayed copy still draws the kept value");
+    let again = s.save_bytes(id).unwrap();
+    assert!(Arc::ptr_eq(&saved, &again), "Save without edits writes nothing new");
+    assert!(!appears_in_pdf(&again, "hunter2"), "the next save still omits it");
+    // Undo back to the saved state is clean even though the graph holds the kept value again.
+    s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+    assert!(s.get(id).unwrap().dirty);
+    s.undo(id).unwrap();
+    assert!(!s.get(id).unwrap().dirty, "undo back to the saved state is clean");
+    assert_eq!(value(&s), ["hunter2"], "the kept value stays through the undo");
+    assert!(!appears_in_pdf(&s.get(id).unwrap().bytes, "hunter2"), "and the working bytes are the saved file's again");
 }
 
 /// #3926 / #3943 review: signing writes the signed file from the same copy a save does, so a
@@ -5581,6 +5618,35 @@ fn a_zoomed_link_follows_its_page_and_loses_it_when_the_page_is_deleted() {
     assert_eq!(action(&s), LinkAction::Page { page: 1, zoom }, "undo restores the destination and its zoom");
 }
 
+/// A comment inserted or removed moves the `/Annots` positions the listed links carry: the
+/// listed link indexes follow, both for reconciliation and when the link list itself changed,
+/// and undo brings them back.
+#[test]
+fn comment_edits_move_the_listed_link_indexes() {
+    let (mut s, id) = session_with(1);
+    s.apply(id, rect_comment(0, [10.0, 10.0, 30.0, 30.0])).unwrap();
+    s.apply(
+        id,
+        Edit::AddLink { page: 0, rect: [40.0, 40.0, 80.0, 60.0], action: LinkAction::Uri("https://example.org".into()), style: LinkStyle::default() },
+    )
+    .unwrap();
+    let links = |s: &Session| s.get(id).unwrap().info.links.clone();
+    assert_eq!(links(&s).len(), 1);
+    assert_eq!(links(&s)[0].index, 1, "the link follows the comment");
+    // Deleting the comment moves the link up one position.
+    s.apply(id, Edit::DeleteAnnotation { page: 0, index: 0 }).unwrap();
+    assert_eq!(links(&s).len(), 1);
+    assert_eq!(links(&s)[0].index, 0, "the link's listed position follows");
+    assert_eq!(s.get(id).unwrap().links()[0].index, 0);
+    // Undo puts the comment back: the position moves back with it.
+    s.undo(id).unwrap();
+    assert_eq!(links(&s)[0].index, 1, "undo restores the position too");
+    // Deleting the link itself leaves no listed link behind (the comment is back at 0, the link at 1).
+    s.apply(id, Edit::DeleteLink { page: 0, index: 1 }).unwrap();
+    assert!(links(&s).is_empty(), "the deleted link is no longer listed");
+    assert!(s.get(id).unwrap().links().is_empty());
+}
+
 #[test]
 fn links_from_urls_and_link_edits() {
     // One page whose text contains a web address.
@@ -5970,6 +6036,24 @@ fn every_refresh_reads_the_signatures_again() {
         assert_eq!(signed.len(), 1, "the refresh reads the signatures again");
         assert_ne!(signed[0].modification, sign::Modification::None, "and what it validates against");
     }
+}
+
+/// An unsigned document's incremental edits skip the signature listing: they cannot add a
+/// signature field, a fieldless certification or a document timestamp.
+#[test]
+fn unsigned_document_skips_signature_listing_on_incremental_edits() {
+    let mut s = Session::new();
+    let id = s.open("form.pdf", None, Arc::new(form_fixture()), None).unwrap();
+    let before = crate::doc_state::signature_lists();
+    for edit in [
+        Edit::SetInfo { key: "Title".into(), value: "Kept".into() },
+        Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) },
+        rect_comment(0, [80.0, 80.0, 120.0, 120.0]),
+        Edit::AddText { page: 0, text: AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..AddedText::default() } },
+    ] {
+        s.apply(id, edit).unwrap();
+    }
+    assert_eq!(crate::doc_state::signature_lists(), before, "incremental edits on an unsigned document skip the listing");
 }
 
 #[test]
@@ -9657,6 +9741,40 @@ fn layout_ready_scripts_run_again_after_text_grows_the_form() {
     assert_eq!(pages(&s), vec![after.to_string()], "layout:ready read the new page count");
 }
 
+/// Reverting after an XFA script ran away starts the form over as on opening: its layout and
+/// template are read again and its scripts run again.
+#[test]
+fn revert_turns_xfa_scripts_back_on_after_a_runaway() {
+    let template = pdfcraft_xfa::fixtures::growable_text_template(false)
+        .replacen(
+            "<pageSet>",
+            r#"<event activity="ready" ref="$layout"><script contentType="application/x-javascript">xfa.form.form.log.rawValue = (xfa.form.form.log.rawValue || "") + "L";</script></event><field name="log" w="1in" h="0.3in"><ui><textEdit/></ui><event activity="calculate"><script contentType="application/x-javascript">xfa.form.form.log.rawValue = (xfa.form.form.log.rawValue || "") + "C";</script></event></field><pageSet>"#,
+            1,
+        )
+        .replacen(
+            r#"<field name="ACTIVIDADES" w="540pt" minH="207.017mm">"#,
+            r#"<field name="ACTIVIDADES" w="540pt" minH="207.017mm"><event activity="exit"><script contentType="application/x-javascript">if (this.rawValue == "run") { function f() { for (var j = 0; j &lt; 99999; j++) {} } for (var k = 0; k &lt; 5000; k++) f(); }</script></event>"#,
+            1,
+        );
+    let mut s = Session::new();
+    let id = s.open("growing.pdf", None, Arc::new(pdfcraft_xfa::fixtures::shell(&template)), None).unwrap();
+    let log = |s: &Session| s.get(id).unwrap().form.iter().find(|f| f.name == "log").map(|f| f.value.clone()).unwrap_or_default();
+    let _ = s.take_js_output(id);
+    let opened = log(&s);
+    assert!(opened.iter().any(|v| v.contains('L')), "layout:ready ran on opening: {opened:?}");
+    s.apply(id, Edit::SetFieldValue { name: "ACTIVIDADES".into(), value: FieldValue::Text("run".into()) }).unwrap();
+    assert!(s.get(id).unwrap().xfa_scripts_off(), "the runaway turned the form's scripts off");
+    s.revert(id).unwrap();
+    let doc = s.get(id).unwrap();
+    assert!(!doc.xfa_scripts_off(), "Revert turns the form's scripts back on");
+    assert!(doc.xfa.is_some() && doc.xfa_template.is_some(), "its layout and template are read again");
+    assert_eq!(log(&s), opened, "the saved form with its opening script results is back");
+    // Scripts run again after Revert: changing a field recalculates the form.
+    let calculates = |v: &[String]| v.iter().map(|s| s.matches('C').count()).sum::<usize>();
+    s.apply(id, Edit::SetFieldValue { name: "ACTIVIDADES".into(), value: FieldValue::Text("ok".into()) }).unwrap();
+    assert!(calculates(&log(&s)) > calculates(&opened), "a calculate script ran again: {:?}", log(&s));
+}
+
 /// An edit whose change script runs away runs no more of the form's scripts, even when its text
 /// lays the form out again: the layout:ready scripts that a new layout runs wait, and the scripts
 /// turn off once the edit is done.
@@ -12404,6 +12522,28 @@ fn undo_never_makes_an_unsaved_document_clean() {
     s.apply(new, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
     s.undo(new).unwrap();
     assert!(!s.get(new).unwrap().dirty, "once saved, undo back to the saved state is clean");
+}
+
+/// A refresh failure rolls the edit back; the undo and redo history it had not been committed to
+/// stays as it was, so the redo step it would have replaced still applies.
+#[test]
+fn a_failed_apply_keeps_the_redo_history() {
+    let (mut s, id) = session_with(1);
+    s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+    s.undo(id).unwrap();
+    assert!(s.get(id).unwrap().can_undo().is_none(), "only the rotated state is ahead");
+    panic_on_refresh(1);
+    let err = s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap_err();
+    assert_eq!(err, EditError::Reopen("injected refresh panic".into()));
+    {
+        let d = s.get(id).unwrap();
+        assert_eq!(d.info.pages[0].rotation, 0, "the failed edit is rolled back");
+        let ed = d.editor.as_ref().unwrap();
+        assert!(ed.undo.is_empty(), "no undo step for the failed edit");
+        assert_eq!(ed.redo.len(), 1, "the redo step it did not replace survives");
+    }
+    s.redo(id).unwrap();
+    assert_eq!(s.get(id).unwrap().info.pages[0].rotation, 90, "the redo step still applies");
 }
 
 #[test]

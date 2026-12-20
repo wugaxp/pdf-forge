@@ -876,21 +876,30 @@ fn field_chain(doc: &Document, r: ObjRef) -> Vec<ObjRef> {
 /// no longer show how long the typed password was. `/DV` and the field's scripts stay.
 ///
 /// A value can sit on the field, on one of its widgets, or on an ancestor it inherits from
-/// (`/V` is inheritable). Each is removed; an ancestor's only when every field inheriting from it
-/// is such a password field. Where an ancestor's value is shared with other fields and stays, the
-/// password field gets an empty value of its own so it no longer inherits it. Returns how many
-/// fields were cleared.
+/// (`/V` is inheritable), whether reached through `/Parent` or only through the `/Kids` tree. Each
+/// is removed; an ancestor's only when every field inheriting from it is such a password field.
+/// Where an ancestor's value is shared with other fields and stays, the password field gets an
+/// empty value of its own so it no longer inherits it. Returns how many fields were cleared.
 pub fn clear_password_values(doc: &mut Document) -> Result<usize, FormError> {
     let targets = password_fields(doc);
     if targets.is_empty() {
         return Ok(0);
     }
     let is_password = |f: &Field| f.kind == FieldKind::Text && f.has(flags::PASSWORD);
-    // Each field's ancestors, found once: only values change below, never `/Parent` (#3943
-    // review: walking them again for every ancestor of every target was quadratic).
-    let chains: Vec<(bool, Vec<ObjRef>)> = fields(doc).iter().map(|g| (is_password(g), field_chain(doc, g.obj))).collect();
+    let all = fields(doc);
+    // Each field's ancestors, found once for the whole form: only values change below, never a
+    // parent link (#3943 review: walking them again for every ancestor of every target was
+    // quadratic).
+    let ancestors = password_ancestors(doc, &all);
+    // For every ancestor: whether all fields inheriting from it are password fields, so its value
+    // is removed only when no other field needs it.
+    let mut exclusive: std::collections::HashMap<ObjRef, bool> = std::collections::HashMap::new();
+    for g in &all {
+        for a in ancestors.get(&g.obj).into_iter().flatten() {
+            *exclusive.entry(*a).or_insert(true) &= is_password(g);
+        }
+    }
     for f in &targets {
-        let chain = field_chain(doc, f.obj);
         for w in &f.widgets {
             if w.obj != f.obj {
                 doc.update_dict(w.obj, |d| {
@@ -902,12 +911,11 @@ pub fn clear_password_values(doc: &mut Document) -> Result<usize, FormError> {
             d.remove(b"V");
         })?;
         let mut shared_value_kept = false;
-        for a in chain.iter().skip(1) {
+        for a in ancestors.get(&f.obj).into_iter().flatten() {
             if doc.get(*a).as_dict().is_none_or(|d| d.get(b"V").is_none()) {
                 continue;
             }
-            let exclusive = chains.iter().filter(|(_, chain)| chain.contains(a)).all(|(password, _)| *password);
-            if exclusive {
+            if exclusive.get(a).copied().unwrap_or(false) {
                 doc.update_dict(*a, |d| {
                     d.remove(b"V");
                 })?;
@@ -924,6 +932,87 @@ pub fn clear_password_values(doc: &mut Document) -> Result<usize, FormError> {
         redraw(doc, f, &restored, &mut NoScripts)?;
     }
     Ok(targets.len())
+}
+
+/// Each field's ancestors in the form's field tree: both `/Parent` links and the down links of
+/// `/Kids` from `/AcroForm /Fields` and the page annotations (ISO 32000-2 §12.7.4.2 lets a kid
+/// omit `/Parent`), nearest first and without repeats. A value inherited through `/Kids` alone is
+/// found as well as one through `/Parent` (#3943 review).
+fn password_ancestors(doc: &Document, all: &[Field]) -> std::collections::HashMap<ObjRef, Vec<ObjRef>> {
+    let mut up: std::collections::HashMap<ObjRef, Vec<ObjRef>> = std::collections::HashMap::new();
+    let mut link = |child: ObjRef, parent: ObjRef| {
+        if child != parent {
+            let parents = up.entry(child).or_default();
+            if !parents.contains(&parent) {
+                parents.push(parent);
+            }
+        }
+    };
+    let mut roots: Vec<ObjRef> = acroform(doc)
+        .and_then(|af| af.get(b"Fields").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned()))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Object::as_ref)
+        .collect();
+    for p in page_refs(doc) {
+        let annots =
+            doc.get(p).as_dict().and_then(|d| d.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned())).unwrap_or_default();
+        roots.extend(annots.iter().filter_map(Object::as_ref));
+    }
+    // Down the `/Kids` tree from the form's roots and the page annotations; each node read once
+    // and 64 deep, as the field walk bounds them.
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(ObjRef, usize)> = roots.iter().rev().map(|r| (*r, 0)).collect();
+    while let Some((r, depth)) = stack.pop() {
+        if depth > 64 || !seen.insert(r) {
+            continue;
+        }
+        let obj = doc.get(r);
+        let Some(d) = obj.as_dict() else { continue };
+        let kids: Vec<ObjRef> = d
+            .get(b"Kids")
+            .map(|k| doc.resolve(k))
+            .and_then(|k| k.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Object::as_ref)
+            .collect();
+        for k in kids.into_iter().rev() {
+            link(k, r);
+            stack.push((k, depth + 1));
+        }
+    }
+    // Up the `/Parent` chains of every field, widget and tree root, at most 64 deep.
+    let nodes = all.iter().flat_map(|f| std::iter::once(f.obj).chain(f.widgets.iter().map(|w| w.obj))).chain(roots.iter().copied());
+    for r in nodes {
+        let mut cur = r;
+        for _ in 0..64 {
+            let Some(Object::Ref(parent)) = doc.get(cur).as_dict().and_then(|d| d.get(b"Parent").cloned()) else { break };
+            link(cur, parent);
+            cur = parent;
+        }
+    }
+    let mut out: std::collections::HashMap<ObjRef, Vec<ObjRef>> = std::collections::HashMap::new();
+    for f in all {
+        let mut list: Vec<ObjRef> = Vec::new();
+        let mut next: Vec<ObjRef> = up.get(&f.obj).cloned().unwrap_or_default();
+        let mut i = 0;
+        while i < next.len() && list.len() < 64 {
+            let a = next[i];
+            i += 1;
+            if a == f.obj || list.contains(&a) {
+                continue;
+            }
+            list.push(a);
+            if let Some(parents) = up.get(&a) {
+                next.extend(parents.iter().copied());
+            }
+        }
+        if !list.is_empty() {
+            out.insert(f.obj, list);
+        }
+    }
+    out
 }
 
 /// Whether `field`'s `key` (`/V` or `/DV`, its own or inherited) is a stream with data, which

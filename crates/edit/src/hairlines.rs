@@ -16,6 +16,7 @@ use pdfcraft_cos::{Dict, Document, Name, ObjRef, Object, Stream};
 use std::collections::{HashMap, HashSet};
 
 use crate::page_streams::PageStreams;
+use crate::place::live_page;
 use crate::{EditError, check, n, page_list};
 
 /// The stream `r` holds, if it is one.
@@ -151,8 +152,11 @@ fn rewrite(
     doc: &Document,
     forms: &mut Vec<Drawn>,
     renames: &Renames,
-) -> (Option<Vec<u8>>, usize) {
+) -> Result<(Option<Vec<u8>>, usize), EditError> {
     let parsed = parse(data);
+    if parsed.skipped != 0 || parsed.ambiguous_images != 0 {
+        return Err(EditError::Invalid("the page has content this build could not read exactly; no hairlines were changed".into()));
+    }
     let mut ops: Vec<Op> = parsed.ops;
     let mut fixed = 0usize;
     let mut changed = false;
@@ -252,7 +256,7 @@ fn rewrite(
         }
         out.push(op);
     }
-    (changed.then(|| serialize_ops(&out)), fixed)
+    Ok((changed.then(|| serialize_ops(&out)), fixed))
 }
 
 /// What a run keeps across pages.
@@ -334,6 +338,10 @@ fn fresh_name(xobjects: &Dict, name: &[u8]) -> Name {
     }
 }
 
+/// Each stream's new bytes (`None` where unchanged), the strokes fixed, and the context's new
+/// `/XObject` dictionary when its names must point at copies.
+type FixedContext = (Vec<Option<Vec<u8>>>, usize, Option<Dict>);
+
 /// Rewrite one drawing context - a page's streams, or a form's - that starts in `start`, and
 /// the forms it draws. Returns each stream's new bytes (`None` where it did not change), the
 /// strokes fixed (in the forms too), and the `/XObject` dictionary for the context's resources
@@ -346,22 +354,22 @@ fn fix_context(
     start: &State,
     resources: Option<&Dict>,
     depth: usize,
-) -> (Vec<Option<Vec<u8>>>, usize, Option<Dict>) {
+) -> Result<FixedContext, EditError> {
     let none = Renames::new();
     let mut drawn: Vec<Drawn> = Vec::new();
     let mut state = start.clone();
     let mut new: Vec<Option<Vec<u8>>> = Vec::with_capacity(data.len());
     let mut fixed = 0usize;
     for d in data {
-        let (bytes, count) = rewrite(d, &mut state, h, resources, doc, &mut drawn, &none);
+        let (bytes, count) = rewrite(d, &mut state, h, resources, doc, &mut drawn, &none)?;
         fixed += count;
         new.push(bytes);
     }
     if drawn.is_empty() {
-        return (new, fixed, None);
+        return Ok((new, fixed, None));
     }
     let Some(xo) = resources.and_then(|r| r.get(b"XObject")).map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) else {
-        return (new, fixed, None);
+        return Ok((new, fixed, None));
     };
     // The object each (name, key) is drawn as, and each name's objects in order of first use.
     let mut chosen: HashMap<(Name, Key), ObjRef> = HashMap::new();
@@ -371,7 +379,7 @@ fn fix_context(
         if chosen.contains_key(&(d.name.clone(), k)) {
             continue;
         }
-        let (to, count) = fix_form(doc, run, h, d.r, d.ctm, d.width, depth + 1);
+        let (to, count) = fix_form(doc, run, h, d.r, d.ctm, d.width, depth + 1)?;
         fixed += count;
         chosen.insert((d.name.clone(), k), to);
         match targets.iter_mut().find(|(name, _)| *name == d.name) {
@@ -408,21 +416,33 @@ fn fix_context(
         // The same rewrite again, with the renamed `Do`s.
         let mut state = start.clone();
         let mut again: Vec<Drawn> = Vec::new();
-        new = data.iter().map(|d| rewrite(d, &mut state, h, resources, &*doc, &mut again, &renames).0).collect();
+        let mut rewritten: Vec<Option<Vec<u8>>> = Vec::with_capacity(data.len());
+        for d in data {
+            rewritten.push(rewrite(d, &mut state, h, resources, &*doc, &mut again, &renames)?.0);
+        }
+        new = rewritten;
     }
-    (new, fixed, changed.then_some(repointed))
+    Ok((new, fixed, changed.then_some(repointed)))
 }
 
 /// The object `r` is drawn as under `ctm` with line width `width` in effect, rewritten for
 /// them, and the strokes that rewrite fixed. It is `r` itself, rewritten in place, unless
 /// something else draws `r` differently; then it is a copy.
-fn fix_form(doc: &mut Document, run: &mut Run, h: &Hairlines, r: ObjRef, ctm: [f64; 6], width: f64, depth: usize) -> (ObjRef, usize) {
+fn fix_form(
+    doc: &mut Document,
+    run: &mut Run,
+    h: &Hairlines,
+    r: ObjRef,
+    ctm: [f64; 6],
+    width: f64,
+    depth: usize,
+) -> Result<(ObjRef, usize), EditError> {
     let k = key_of(ctm, width);
     if let Some(&to) = run.done.get(&(r, k)) {
-        return (to, 0);
+        return Ok((to, 0));
     }
     if depth > MAX_DEPTH || run.budget == 0 {
-        return (r, 0);
+        return Ok((r, 0));
     }
     run.budget -= 1;
     // Marked before rewriting, so a form that draws itself ends.
@@ -430,12 +450,12 @@ fn fix_form(doc: &mut Document, run: &mut Run, h: &Hairlines, r: ObjRef, ctm: [f
     let s = match run.original.get(&r) {
         Some(s) => s.clone(),
         None => {
-            let Some(s) = stream_of(doc, r) else { return (r, 0) };
+            let Some(s) = stream_of(doc, r) else { return Ok((r, 0)) };
             run.original.insert(r, s.clone());
             s
         }
     };
-    let Ok(data) = s.decoded() else { return (r, 0) };
+    let Ok(data) = s.decoded() else { return Ok((r, 0)) };
     let matrix = s.dict.get(b"Matrix").map(|m| doc.resolve(m)).and_then(|m| m.as_array().cloned()).and_then(|a| {
         let v: Vec<f64> = a.iter().filter_map(|x| doc.resolve(x).as_f64()).collect();
         <[f64; 6]>::try_from(v).ok()
@@ -445,7 +465,7 @@ fn fix_form(doc: &mut Document, run: &mut Run, h: &Hairlines, r: ObjRef, ctm: [f
         None => ctm,
     };
     let res = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned());
-    let (new, fixed, xo) = fix_context(doc, run, h, std::slice::from_ref(&data), &State::new(base, width), res.as_ref(), depth);
+    let (new, fixed, xo) = fix_context(doc, run, h, std::slice::from_ref(&data), &State::new(base, width), res.as_ref(), depth)?;
     let bytes = new.into_iter().next().flatten();
     let to = if bytes.is_none() && xo.is_none() {
         if run.used.get(&r) == Some(&true) {
@@ -478,7 +498,7 @@ fn fix_form(doc: &mut Document, run: &mut Run, h: &Hairlines, r: ObjRef, ctm: [f
         }
     };
     run.done.insert((r, k), to);
-    (to, fixed)
+    Ok((to, fixed))
 }
 
 /// Fix the hairlines on `pages` (0-based). Each page's content, and each Form XObject it draws
@@ -500,14 +520,15 @@ pub fn fix_hairlines(doc: &mut Document, pages: &[usize], h: &Hairlines) -> Resu
         Run { done: HashMap::new(), shared: drawn_elsewhere(doc, pages), used: HashMap::new(), original: HashMap::new(), budget: MAX_FORMS };
     let mut done_glyphs: HashSet<ObjRef> = HashSet::new();
     for &i in pages {
-        let Some(page) = page_list(doc).get(i).cloned() else { continue };
+        let Some(walk) = all.get(i) else { continue };
+        let page = live_page(doc, walk);
         let resources = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned());
         let mut page_fixed = 0usize;
         // The page's streams, each rewritten on its own (state carries across them), and the
         // forms they draw. A page with a stream that cannot be read is left alone.
         if let Some(streams) = PageStreams::read(doc, &page.dict) {
             let start = State::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0);
-            let (new, fixed, xo) = fix_context(doc, &mut run, h, &streams.data, &start, resources.as_ref(), 0);
+            let (new, fixed, xo) = fix_context(doc, &mut run, h, &streams.data, &start, resources.as_ref(), 0)?;
             page_fixed += fixed;
             streams.write(doc, page.obj, new)?;
             if let Some(xo) = xo {
@@ -622,7 +643,7 @@ fn fix_in_resources(
         let Ok(data) = s.decoded() else { continue };
         let res = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned());
         let mut inner = Vec::new();
-        let (new, n_fixed) = rewrite(&data, &mut State::new(base, 1.0), h, res.as_ref(), doc, &mut inner, &none);
+        let (new, n_fixed) = rewrite(&data, &mut State::new(base, 1.0), h, res.as_ref(), doc, &mut inner, &none)?;
         if let Some(bytes) = new {
             let mut dict = s.dict.clone();
             dict.remove(b"Length");

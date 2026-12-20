@@ -9906,8 +9906,9 @@ fn printer_marks_are_added_from_the_dialog_and_removed() {
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.can_undo(), Some("Add printer marks"));
     assert!(doc.marks().contains(&pdfcraft_engine::MarkKind::PrinterMarks));
-    // No trim box: the whole page is the trim box, so the page grew 36 pt a side for the marks.
-    assert!((doc.info.pages[0].width - (before + 72.0)).abs() < 0.5, "{} → {}", before, doc.info.pages[0].width);
+    // No trim box: the whole page is the trim box, so the crop box grew the 24 pt a side the
+    // marks need (the media box adds the 36 pt make-room margin, hidden by the crop box).
+    assert!((doc.info.pages[0].width - (before + 48.0)).abs() < 0.5, "{} → {}", before, doc.info.pages[0].width);
     assert_eq!(support::shown_notice(&h).unwrap(), "Printer marks added");
     assert!(h.execute("prepress.marks.remove"));
     h.run_steps(3);

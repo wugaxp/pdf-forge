@@ -117,10 +117,12 @@ impl RenderConfig {
         Self { system_fonts: true, ..self }
     }
 
-    /// Build interpreter settings with layer and comment preferences and a font resolver that
-    /// tries bundled Japanese faces, then opt-in installed CJK faces, then standard substitutes.
-    /// Passwords belong to parser construction; request-specific preview overrides are applied
-    /// by `render_page`, which also preserves the caller's warning and cancellation hooks.
+    /// Build interpreter settings with layer and comment preferences and a font resolver: an
+    /// opt-in installed CJK face for the other collections (Windows SimSun and the like keep
+    /// their glyphs), a bundled craft-fonts face for Adobe-Japan1 first and then for anything
+    /// the installed faces couldn't take, then the standard substitutes. Passwords belong to
+    /// parser construction; request-specific preview overrides are applied by `render_page`,
+    /// which also preserves the caller's warning and cancellation hooks.
     fn settings(&self) -> InterpreterSettings {
         let defaults = InterpreterSettings::default();
         let standard = defaults.font_resolver.clone();
@@ -132,7 +134,14 @@ impl RenderConfig {
             annotation_overrides: self.annotations.clone(),
             appearance_overrides: self.appearances.clone(),
             font_resolver: Arc::new(move |query| {
-                japanese_fallback(query).or_else(|| system_fonts.then(|| system_fallback(query)).flatten()).or_else(|| standard(query))
+                let craft = || cjk_fallback(query);
+                let installed = || system_fonts.then(|| system_fallback(query)).flatten();
+                let japanese = matches!(
+                    query,
+                    FontQuery::Fallback(f) if matches!(f.character_collection.as_ref().map(|c| &c.family), Some(CidFamily::AdobeJapan1))
+                );
+                let chosen = if japanese { craft().or_else(installed) } else { installed().or_else(craft) };
+                chosen.or_else(|| standard(query))
             }),
             jbig2_work: self.jbig2_work.unwrap_or(defaults.jbig2_work),
             ..defaults
@@ -140,36 +149,42 @@ impl RenderConfig {
     }
 }
 
-/// A Japanese face from craft-fonts for a CID font of the Adobe-Japan1 collection that the PDF
-/// doesn't embed (`HeiseiMin-W3`, `KozGoPro-Medium`, …). hayro's own substitutes for fonts that
-/// aren't embedded are the Latin standard 14, so such text drew nothing. `None` for every other
-/// font, and when PdfCraft was built without craft-fonts. Only Japanese: no other CJK face is
-/// embedded whole.
-fn japanese_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
+/// A face from craft-fonts for a CID font the PDF doesn't embed and whose collection Namespace
+/// maps to a script craft-fonts has a face for (Adobe-Japan1, GB1, CNS1, Korea1). hayro's own
+/// substitutes for fonts that aren't embedded are the Latin standard 14, so such text drew
+/// nothing. `None` for every other font, and when PdfCraft was built without craft-fonts.
+fn cjk_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
     let FontQuery::Fallback(f) = query else { return None };
-    if f.character_collection.as_ref()?.family != CidFamily::AdobeJapan1 {
-        return None;
-    }
-    let face = match japanese_face(f.post_script_name.as_deref().unwrap_or_default(), f.is_serif, f.is_bold || f.font_weight >= 600) {
-        // BIZ UDMincho before the document face (Shippori Mincho): it covers half-width katakana
-        // (U+FF61–U+FF9F), which Shippori Mincho lacks, and a character the substitute lacks is
-        // drawn as .notdef.
-        JapaneseFace::Mincho => pdfcraft_fonts::ui_japanese_fonts()
-            .into_iter()
-            .find(|c| c.family == "BIZ UDMincho" && c.style == "Regular")
-            .or_else(pdfcraft_fonts::document_japanese_font),
-        JapaneseFace::Gothic { bold } => {
-            let faces = pdfcraft_fonts::ui_japanese_fonts();
-            let style = if bold { "Bold" } else { "Regular" };
-            faces.iter().find(|c| c.family == "BIZ UDPGothic" && c.style == style).or(faces.first()).copied()
+    let face = match f.character_collection.as_ref()?.family {
+        CidFamily::AdobeJapan1 => {
+            match japanese_face(f.post_script_name.as_deref().unwrap_or_default(), f.is_serif, f.is_bold || f.font_weight >= 600) {
+                // BIZ UDMincho before the document face (Shippori Mincho): it covers half-width katakana
+                // (U+FF61–U+FF9F), which Shippori Mincho lacks, and a character the substitute lacks is
+                // drawn as .notdef.
+                JapaneseFace::Mincho => pdfcraft_fonts::ui_japanese_fonts()
+                    .into_iter()
+                    .find(|c| c.family == "BIZ UDMincho" && c.style == "Regular")
+                    .or_else(pdfcraft_fonts::document_japanese_font)?,
+                JapaneseFace::Gothic { bold } => {
+                    let faces = pdfcraft_fonts::ui_japanese_fonts();
+                    let style = if bold { "Bold" } else { "Regular" };
+                    *faces.iter().find(|c| c.family == "BIZ UDPGothic" && c.style == style).or(faces.first())?
+                }
+            }
         }
-    }?;
+        CidFamily::AdobeGB1 => pdfcraft_fonts::document_chinese_font()?,
+        // Traditional Chinese falls back to the Simplified face when the build input has no Hant
+        // face: the shared ideographs still draw, in Simplified forms, rather than nothing.
+        CidFamily::AdobeCNS1 => pdfcraft_fonts::document_traditional_chinese_font().or_else(pdfcraft_fonts::document_chinese_font)?,
+        CidFamily::AdobeKorea1 => pdfcraft_fonts::document_korean_font()?,
+        _ => return None,
+    };
     Some((Arc::new(face.bytes), 0))
 }
 
-/// An installed face for a CID font of an Adobe CJK collection that the PDF doesn't embed and
-/// craft-fonts has no face for (Traditional and Simplified Chinese, Korean, and Japanese in a
-/// build without craft-fonts). `None` for every other font.
+/// An installed face for a CID font of an Adobe CJK collection that the PDF doesn't embed.
+/// Preferred for Chinese and Korean (so a Windows SimSun keeps its glyphs) and used for
+/// Japanese when the build has no craft-fonts face. `None` for every other font.
 fn system_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
     let FontQuery::Fallback(f) = query else { return None };
     crate::system_font::fallback(f)
@@ -377,6 +392,14 @@ pub fn device_pixels(pt: f32, scale: f32) -> u32 {
     if px.is_finite() { px.ceil().max(1.0) as u32 } else { 1 }
 }
 
+/// The scale a tile request renders at: clamped to what a tile accepts (`0.01..=400`), or 1.0
+/// for a NaN scale. The surface cache key, the fit probe, the whole-page surface and the tiles
+/// all use this one value, so a cached surface is always the scale its tiles are cut from.
+fn tile_scale(scale: f32) -> f32 {
+    let clamped = scale.clamp(0.01, 400.0);
+    if clamped.is_nan() { 1.0 } else { clamped }
+}
+
 /// Render one page with a caller-owned parser and cache. Panics inside the renderer are caught
 /// and reported as `Err((message, panicked))`.
 type Output = (u32, u32, Pixels, Option<Arc<crate::text::PageText>>);
@@ -415,9 +438,13 @@ fn render_page<'a>(
     };
     let reading = request_reading(config, &req);
     if req.kind == RequestKind::Text {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
-            Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
-            Ok(None) => Err((format!("page {} does not exist", req.page.saturating_add(1)), false)),
+        return match catch_unwind(AssertUnwindSafe(|| {
+            crate::text::extract_page_filtered(pdf, req.page, settings, crate::text::TextFilter::default())
+        })) {
+            Ok(Ok(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
+            // A page the extractor refused (too many glyphs, mixed replacement text) reports its
+            // own reason instead of reading as a page that doesn't exist.
+            Ok(Err(e)) => Err((e, false)),
             Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
         };
     }
@@ -438,7 +465,7 @@ fn render_page<'a>(
         let options = match req.tile {
             // Tiles are bounded by construction, so the page itself may be arbitrarily large.
             Some(t) => {
-                let scale = req.scale.clamp(0.01, 400.0);
+                let scale = tile_scale(req.scale);
                 let (tw, th) = (t.w.clamp(1, 4096), t.h.clamp(1, 4096));
                 RasterOptions {
                     scale: [scale, scale],
@@ -605,17 +632,17 @@ fn tile_from_surface(surface: &Surface, tile: Tile) -> Option<Output> {
     let src = &*surface.pixels;
     let dst = pixels.bytes_mut();
     let (src_w, src_h) = (surface.width as usize, surface.height as usize);
+    let (tx, ty) = (tile.x as usize, tile.y as usize);
     // Row-wise contiguous copies, one per row rather than one per pixel. Columns the tile
     // hangs past the page's right edge stay zeroed, as do rows past its bottom.
-    let cols = src_w.saturating_sub(tile.x as usize).min(tw as usize);
+    let cols = src_w.saturating_sub(tx).min(tw as usize);
     for row in 0..th as usize {
-        let sy = (tile.y as usize).saturating_add(row);
-        if sy >= src_h {
-            break;
-        }
-        let si = (sy * src_w + tile.x as usize) * 4;
+        // Checked: a hostile tile origin can be any u32, and `* 4` overflowed a 32-bit usize.
+        let Some(sy) = ty.checked_add(row).filter(|sy| *sy < src_h) else { break };
+        let Some(si) = sy.checked_mul(src_w).and_then(|v| v.checked_add(tx)).and_then(|v| v.checked_mul(4)) else { break };
+        let Some(end) = si.checked_add(cols * 4) else { break };
         let di = row * tw as usize * 4;
-        if let (Some(s), Some(d)) = (src.get(si..si + cols * 4), dst.get_mut(di..di + cols * 4)) {
+        if let (Some(s), Some(d)) = (src.get(si..end), dst.get_mut(di..di + cols * 4)) {
             d.copy_from_slice(s);
         }
     }
@@ -636,20 +663,29 @@ fn render_with_surface<'a>(
     let Some(tile) = req.tile.filter(|_| req.kind == RequestKind::Pixels) else {
         return render_page(pdf, cache, settings, config, req);
     };
-    let key = (req.page, req.scale.to_bits(), req.preview, req.tag & PRINT_TAG != 0);
+    // One normalized scale for the key, the probe, the surface and the tiles.
+    let scale = tile_scale(req.scale);
+    let req = RenderRequest { scale, ..req };
+    let key = (req.page, scale.to_bits(), req.preview, req.tag & PRINT_TAG != 0);
     if let Some(out) = surfaces.copy(key, tile) {
         return Ok(out);
     }
     // Tiles are bounded by construction, so the page itself may be arbitrarily large; only one
-    // within `MAX_SURFACE_PIXELS` (and the renderer's side caps) becomes a surface.
-    let (fits, page_pixels) = pdf.pages().get(req.page).map_or((false, 0), |page| {
-        let (w, h) = page.render_dimensions();
-        let scale = req.scale.clamp(0.01, 400.0);
-        let fw = device_pixels(w, scale);
-        let fh = device_pixels(h, scale);
-        let pixels = u64::from(fw) * u64::from(fh);
-        (fw <= MAX_SIDE as u32 && fh <= MAX_SIDE as u32 && pixels <= MAX_SURFACE_PIXELS, pixels)
-    });
+    // within `MAX_SURFACE_PIXELS` (and the renderer's side caps) becomes a surface. The page
+    // model is read inside `catch_unwind`, as in `render_page`: a hostile file must not panic here.
+    let probe = catch_unwind(AssertUnwindSafe(|| {
+        pdf.pages().get(req.page).map_or((false, 0), |page| {
+            let (w, h) = page.render_dimensions();
+            let fw = device_pixels(w, scale);
+            let fh = device_pixels(h, scale);
+            let pixels = u64::from(fw) * u64::from(fh);
+            // The full-page render scales by `effective_scale`; the surface is only usable for
+            // the tiles when that is exactly the tiles' scale.
+            let fits = effective_scale(w, h, scale) == scale && fw <= MAX_SIDE as u32 && fh <= MAX_SIDE as u32 && pixels <= MAX_SURFACE_PIXELS;
+            (fits, pixels)
+        })
+    }));
+    let (fits, page_pixels) = probe.unwrap_or((false, 0));
     if fits && surfaces.worth_building(key, tile, page_pixels) {
         let full = RenderRequest { tile: None, ..req };
         if let Ok((w, h, pixels, None)) = render_page(pdf, cache, settings, config, full) {

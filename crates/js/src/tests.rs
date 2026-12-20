@@ -107,6 +107,60 @@ fn a_script_worker_takes_one_slot_and_gives_it_back() {
     assert!(take_script_slot(&taken, MAX_SCRIPT_WORKERS));
 }
 
+/// A script result or event text past the run's text budget is refused while it is read, not
+/// after copying an unbounded string into Rust.
+#[test]
+fn script_result_and_event_text_are_bounded() {
+    // 2^26 characters: twice the 32 MiB text budget, built by doubling (a native repeat past
+    // the loop limit would trip the engine's loop budget first).
+    let grow = "var s = 'x'; for (var i = 0; i < 26; i++) s += s;";
+    let field = Event::field("Calculate", "total", "0");
+    let cases = [
+        ("script result".to_string(), format!("{grow} s")),
+        ("event value".to_string(), format!("{grow} event.value = s;")),
+        ("event change".to_string(), format!("{grow} event.change = s;")),
+    ];
+    for (label, script) in cases {
+        let o = go(&script, &field);
+        assert!(o.error.as_deref().is_some_and(|e| e.contains("exceeds the text limit")), "{label}: {:?}", o.error);
+    }
+    // Within the budget it still comes through unchanged.
+    let o = go("event.value = 'x'.repeat(1024); 'r'.repeat(1024)", &field);
+    assert_eq!(o.error, None);
+    assert_eq!(o.value.len(), 1024);
+    assert_eq!(o.result.as_deref().map(str::len), Some(1024));
+}
+
+/// `calculateNow()` writes are charged to the same run-wide text budget as field assignments.
+#[test]
+fn calculate_now_writes_are_charged_to_the_text_budget() {
+    let states: Vec<FieldState> = (0..520).map(|i| FieldState::new(format!("f{i}"), FieldType::Text, vec![])).collect();
+    let calculations: Vec<(usize, String)> =
+        (0..states.len()).map(|i| (i, "var s = 'x'; while (s.length < 65536) s += s; event.value = s;".to_string())).collect();
+    let outcome = run_shared_calculations("calculateNow();", &Event::doc("Console"), &doc(), Arc::new(states), &[], &calculations, Limits::default());
+    assert!(outcome.error.as_deref().is_some_and(|e| e.contains("hold more than")), "{:?}", outcome.error);
+}
+
+/// XFA host calls read their arguments through bounded conversions: a huge focus target is
+/// refused while reading, and a huge console line is cut as it is read.
+#[test]
+fn xfa_host_arguments_and_values_are_bounded() {
+    let ev = xfa::XfaEvent { activity: "initialize".into(), target: "form1[0].page1[0].total[0]".into(), ..Default::default() };
+    let run = |script: &str| xfa::run_xfa(script, &ev, &xfa::XfaDoc::default(), &xfa_model::form(), Limits::default());
+    // Doubling: 2^26 characters is twice the 32 MiB budget; 2^21 is two million characters.
+    let grow = |n: usize| format!("var s = 'x'; for (var i = 0; i < {n}; i++) s += s;");
+    let o = run(&format!("{} xfa.host.setFocus(s);", grow(26)));
+    assert!(o.error.as_deref().is_some_and(|e| e.contains("focus target exceeds the text limit")), "{:?}", o.error);
+    let o = run(&format!("{} console.println(s);", grow(21)));
+    assert_eq!(o.error, None, "{o:?}");
+    assert!(o.console.last().is_some_and(|l| l.chars().count() <= 4_097), "{:?}", o.console.last());
+    let o = run(&format!("{} this.rawValue = s;", grow(21)));
+    assert_eq!(o.error, None, "{o:?}");
+    let value =
+        o.effects.iter().find_map(|e| if let xfa::XfaEffect::SetValue { value, .. } = e { Some(value.clone()) } else { None }).expect("set value");
+    assert!(value.chars().count() <= 65_537, "{} chars", value.chars().count());
+}
+
 /// An array of field values copies each entry: one long string listed many times is held to
 /// the run's byte budget, not copied once per listing.
 #[test]
@@ -1113,6 +1167,21 @@ mod xfa_model {
             "click",
         );
         assert_eq!(o.result.as_deref(), Some("4/1"));
+    }
+
+    /// Removing rows renumbers every later row; a run stops removing once that work would
+    /// exceed its budget, leaving the rest of the rows in place instead of doing quadratic work.
+    #[test]
+    fn removing_rows_past_the_renumber_work_cap_stops() {
+        let o = go(
+            "for (var i = 0; i < 900; i++) table._row.addInstance(1); \
+             for (var i = 0; i < 1000; i++) table._row.removeInstance(0); table._row.count",
+            "form1[0].page1[0].go[0]",
+            "click",
+        );
+        assert_eq!(o.error, None, "{o:?}");
+        let count: usize = o.result.as_deref().and_then(|s| s.parse().ok()).expect("a row count");
+        assert!(count > 1, "the renumbering budget stopped the removals, leaving {count} rows: {o:?}");
     }
 
     /// `xfa.host`, `xfa.layout`, `xfa.event` and `app` calls become effects, and messages keep

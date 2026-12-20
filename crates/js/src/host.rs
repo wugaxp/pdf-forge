@@ -121,17 +121,23 @@ pub(crate) fn text(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
     Ok(v.to_string(ctx)?.to_std_string_escaped())
 }
 
-/// [`text`] cut to a message's length ([`xfa::clip`]), without first copying all of a longer
-/// string.
-pub(crate) fn text_line(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
+/// [`text`], cut as it is read to at most `max_chars` characters (plus what a clip needs to see
+/// there is more): no full Rust copy of a longer JavaScript string is made.
+pub(crate) fn text_bounded(v: &JsValue, ctx: &mut Context, max_chars: usize) -> JsResult<String> {
     if v.is_undefined() || v.is_null() {
         return Ok(String::new());
     }
     let js = v.to_string(ctx)?;
-    // Two UTF-16 units per character at most: the clip still sees more than a line's worth.
-    let keep = xfa::MAX_LINE.saturating_add(1).saturating_mul(2);
+    // Two UTF-16 units per character at most: the clip still sees more than `max_chars` worth.
+    let keep = max_chars.saturating_add(1).saturating_mul(2);
     let js = if js.len() > keep { js.get(..keep).unwrap_or_default() } else { js };
-    Ok(xfa::clip(js.to_std_string_escaped()))
+    Ok(js.to_std_string_escaped())
+}
+
+/// [`text`] cut to a message's length ([`xfa::clip`]), without first copying all of a longer
+/// string.
+pub(crate) fn text_line(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
+    Ok(xfa::clip(text_bounded(v, ctx, xfa::MAX_LINE)?))
 }
 
 pub(crate) fn arg(args: &[JsValue], i: usize) -> JsValue {

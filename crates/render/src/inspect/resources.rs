@@ -563,13 +563,22 @@ trailer << /Size 13 /Root 1 0 R >>
     fn doc_info_says_which_face_stands_in_and_why() {
         let info = inspect(Arc::new(NOT_EMBEDDED.to_vec()), None).expect("opens");
 
-        // The one that matters most to a user: a Chinese PDF that draws nothing. Before this,
-        // doc_info said only `embedded: false` and left them to guess.
+        // The one that matters most to a user: a Chinese PDF that depends on a substitute.
+        // Before this, doc_info said only `embedded: false` and left them to guess.
         let cjk = font(&info.fonts, "STSong-Light");
         assert!(!cjk.embedded);
-        assert_eq!(cjk.substitute, None, "no licensed Chinese face, so nothing stands in");
-        let why = cjk.substitution.as_deref().unwrap_or_default();
-        assert!(why.contains("no licensed face") && why.contains("rather than the wrong glyphs"), "{why}");
+        match &cjk.substitute {
+            Some(face) => {
+                let bundled = pdfcraft_fonts::document_chinese_font().map(|f| f.name());
+                assert_eq!(Some(face.as_str()), bundled.as_deref(), "the bundled Chinese face stands in when the build has one: {cjk:?}");
+                assert!(!face.starts_with("Helvetica") && !face.starts_with("Times"), "a Latin face is never a Chinese substitute: {face}");
+            }
+            None => {
+                assert!(pdfcraft_fonts::document_chinese_font().is_none(), "a bundled Chinese face would stand in: {cjk:?}");
+                let why = cjk.substitution.as_deref().unwrap_or_default();
+                assert!(why.contains("no licensed face") && why.contains("rather than the wrong glyphs"), "{why}");
+            }
+        }
 
         // An aliased standard-14 name resolves to the real face, whose metrics are exact.
         let arial = font(&info.fonts, "ArialMT");

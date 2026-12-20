@@ -344,8 +344,12 @@ impl AppearanceCache {
         if self.entries.len() >= 1_000_000 {
             self.clear();
         }
-        if self.bytes.saturating_add(stream.raw.len()) <= Self::MAX_BYTES {
-            self.bytes += stream.raw.len();
+        // Replacing the same annotation (a changed crop box drew it again) frees what the old
+        // entry held first: only the net growth counts against the budget.
+        let old = self.entries.get(&r).map(|(_, b)| b.stream.raw.len());
+        let next = self.bytes.saturating_sub(old.unwrap_or(0)).saturating_add(stream.raw.len());
+        if next <= Self::MAX_BYTES {
+            self.bytes = next;
             self.entries.insert(r, (crop, built.clone()));
         }
         // Else over budget: keep serving the entries already cached instead of growing.

@@ -63,6 +63,10 @@ mod revision_classification_tests;
 pub struct SignatureInfo {
     /// Fully qualified field name.
     pub field: String,
+    /// A listing row for a signature that is not the value of any field (`/Perms /DocMDP`
+    /// certification, standalone document timestamp, or the unread-fields warning): its `field`
+    /// names its role, not a form field, so no widget is drawn with its verdict.
+    pub fieldless: bool,
     pub signed: bool,
     /// 0-based page of its widget, and the widget rectangle (user space).
     pub page: Option<usize>,

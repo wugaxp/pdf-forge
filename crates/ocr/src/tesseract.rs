@@ -475,14 +475,38 @@ impl Recognizer for TesseractCli {
 
     /// Write the page as a PNG and read it back as TSV.
     fn recognize(&self, image: &OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
+        let (png, _) = encode_png(image.width, image.height, image.rgba.clone())?;
+        self.recognize_png(&png, options)
+    }
+
+    fn recognize_owned(&self, image: &mut OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
+        let expected = (image.width as usize).checked_mul(image.height as usize).and_then(|p| p.checked_mul(4));
+        if expected != Some(image.rgba.len()) {
+            return Err(OcrError::Process("the page image buffer does not match its size".into()));
+        }
+        // Move the pixels into the codec's image and back out without a copy; the size check above
+        // makes `from_u8` succeed, and the buffer comes back even when encoding fails.
+        let (width, height) = (image.width, image.height);
+        let rgba = std::mem::take(&mut image.rgba);
+        let img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgba, rgba)
+            .map_err(|e| OcrError::Process(format!("encoding the page image failed: {e}")))?;
+        let encoded = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default());
+        image.rgba = img.into_data();
+        let png = encoded.map_err(|e| OcrError::Process(format!("encoding the page image failed: {e}")))?;
+        self.recognize_png(&png, options)
+    }
+}
+
+impl TesseractCli {
+    /// Write the PNG `png` to a private temp file and read it back as TSV.
+    fn recognize_png(&self, png: &[u8], options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
         let lang = language_code(&options.language);
-        let png = encode_png(image)?;
         let dir = TempDir::create()?;
         let png_path = dir.path.join("page.png");
         {
             let mut f = std::fs::File::create(&png_path).map_err(|e| OcrError::Process(format!("creating the image file failed: {e}")))?;
             set_private(&mut f);
-            f.write_all(&png).map_err(|e| OcrError::Process(format!("writing the image failed: {e}")))?;
+            f.write_all(png).map_err(|e| OcrError::Process(format!("writing the image failed: {e}")))?;
         }
         // Fixed argv, no shell: tesseract <png> stdout -l <lang> tsv.
         let tsv = self.run(&[&png_path.to_string_lossy(), "stdout", "-l", lang, "tsv"], self.timeout, self.max_output)?;
@@ -494,12 +518,15 @@ impl Recognizer for TesseractCli {
     }
 }
 
-/// Encode an RGBA raster as PNG (the interchange format Tesseract reads best).
-fn encode_png(image: &OcrImage) -> Result<Vec<u8>, OcrError> {
-    let img = craft_image_codecs::Image::from_u8(image.width, image.height, craft_image_codecs::ChannelLayout::Rgba, image.rgba.clone())
+/// Encode an RGBA raster as PNG (the interchange format Tesseract reads best), returning the
+/// pixels as well as the PNG: the caller moved its buffer in and gets it back without a copy.
+fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), OcrError> {
+    let img = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgba, rgba)
         .map_err(|e| OcrError::Process(format!("encoding the page image failed: {e}")))?;
-    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-        .map_err(|e| OcrError::Process(format!("encoding the page image failed: {e}")))
+    let encoded = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default());
+    let rgba = img.into_data();
+    let png = encoded.map_err(|e| OcrError::Process(format!("encoding the page image failed: {e}")))?;
+    Ok((png, rgba))
 }
 
 /// Make a just-created file owner-only, where the OS supports it (Unix). Windows relies on the
@@ -891,7 +918,8 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nenv | grep -v '^_='\n").unwrap();
         make_executable(&script);
         let t = TesseractCli::new(script);
-        let png = encode_png(&blot(8, 8, 0, 0, 4, 4)).unwrap();
+        let blot = blot(8, 8, 0, 0, 4, 4);
+        let png = encode_png(blot.width, blot.height, blot.rgba).unwrap().0;
         std::fs::write(dir.join("page.png"), png).unwrap();
         let png_arg = dir.join("page.png").to_string_lossy().into_owned();
         let tsv = t.run(&[png_arg.as_str(), "stdout", "-l", "eng", "tsv"], t.timeout, t.max_output).unwrap();

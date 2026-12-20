@@ -11,9 +11,59 @@
 //! hit in any reading counts; where hits from different readings overlap, the one that starts
 //! first is kept (the longer on a tie). A soft hyphen needs no second reading: it draws nothing,
 //! and a line that ends in one always runs on.
-use super::device::ligature_letters;
-use super::{PageText, fold_case};
+use super::PageText;
+use super::device::ligature_of;
+use std::borrow::Cow;
 use std::ops::Range;
+
+/// Append `c` as search folds text: compatibility ligatures expanded, and case folded unless
+/// `sensitive`.
+fn fold_char(c: char, sensitive: bool, out: &mut String) {
+    if let Some(letters) = ligature_of(c) {
+        out.push_str(letters);
+        return;
+    }
+    if sensitive {
+        out.push(c);
+    } else {
+        match c {
+            'I' | 'i' | '\u{130}' | '\u{131}' => out.push('i'),
+            'Σ' | 'σ' | 'ς' => out.push('σ'),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+}
+
+/// Whether folding `c` gives exactly `c` (no ligature expansion and no case change).
+fn folded_in_place(c: char, sensitive: bool) -> bool {
+    if ligature_of(c).is_some() {
+        return false;
+    }
+    if sensitive {
+        return true;
+    }
+    match c {
+        'I' | 'i' | '\u{130}' | '\u{131}' => c == 'i',
+        'Σ' | 'σ' | 'ς' => c == 'σ',
+        _ => {
+            let mut lower = c.to_lowercase();
+            matches!((lower.next(), lower.next()), (Some(x), None) if x == c)
+        }
+    }
+}
+
+/// `s` folded as [`fold_char`] folds its characters: borrowed when nothing changes, as for most
+/// glyphs, so a search doesn't allocate a string per glyph.
+fn fold_text(s: &str, sensitive: bool) -> Cow<'_, str> {
+    if s.chars().all(|c| folded_in_place(c, sensitive)) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        fold_char(c, sensitive, &mut out);
+    }
+    Cow::Owned(out)
+}
 
 /// How a line ending in a hyphen between two letters is read.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,13 +91,12 @@ pub(super) fn find(page: &PageText, query: &str, sensitive: bool, whole_words: b
     if limit == 0 {
         return Vec::new();
     }
-    let fold = |s: &str| if sensitive { ligature_letters(s.to_owned()) } else { fold_case(&ligature_letters(s.to_owned())) };
-    let query: String = fold(query).chars().filter(|&c| !is_invisible(c)).collect();
+    let query: String = fold_text(query, sensitive).chars().filter(|&c| !is_invisible(c)).collect();
     let needle: Vec<char> = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let texts: Vec<String> = page.glyphs.iter().map(|g| fold(&g.text)).collect();
+    let texts: Vec<Cow<'_, str>> = page.glyphs.iter().map(|g| fold_text(&g.text, sensitive)).collect();
     let divided: Vec<bool> = (0..texts.len()).map(|i| divides(page, &texts, i)).collect();
     let readings: &[Hyphen] = if divided.contains(&true) { &[Hyphen::Written, Hyphen::Joined, Hyphen::Kept] } else { &[Hyphen::Written] };
     let prefix = prefix_table(&needle);
@@ -90,8 +139,7 @@ pub(super) fn find_in_text(text: &str, query: &str, sensitive: bool, whole_words
     if limit == 0 {
         return Vec::new();
     }
-    let fold = |s: &str| if sensitive { ligature_letters(s.to_owned()) } else { fold_case(&ligature_letters(s.to_owned())) };
-    let query: String = fold(query).chars().filter(|&c| !is_invisible(c)).collect();
+    let query: String = fold_text(query, sensitive).chars().filter(|&c| !is_invisible(c)).collect();
     let needle: Vec<char> = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
     if needle.is_empty() {
         return Vec::new();
@@ -100,8 +148,11 @@ pub(super) fn find_in_text(text: &str, query: &str, sensitive: bool, whole_words
     let mut chars: Vec<(char, usize)> = Vec::new();
     let mut zero_width_space: Vec<bool> = Vec::new();
     let mut pending_zero_width_space = false;
+    let mut folded = String::new();
     for (index, (_, c)) in text.char_indices().enumerate() {
-        for c in fold(c.encode_utf8(&mut [0; 4])).chars() {
+        folded.clear();
+        fold_char(c, sensitive, &mut folded);
+        for c in folded.chars() {
             if is_invisible(c) {
                 pending_zero_width_space |= c == '\u{200B}';
                 continue;
@@ -138,7 +189,7 @@ fn prefix_table(needle: &[char]) -> Vec<usize> {
 /// Whether glyph `i` ends its line with a hyphen that follows a letter of its word, and the next
 /// line starts with a letter. `texts` are the glyphs' folded texts; the invisible characters find
 /// skips are passed over on both sides.
-fn divides(page: &PageText, texts: &[String], i: usize) -> bool {
+fn divides(page: &PageText, texts: &[Cow<'_, str>], i: usize) -> bool {
     let Some(text) = texts.get(i) else { return false };
     let mut back = text.chars().rev().filter(|&c| !is_invisible(c));
     if !back.next().is_some_and(is_hyphen) {
@@ -162,7 +213,7 @@ fn divides(page: &PageText, texts: &[String], i: usize) -> bool {
 /// skipped ZERO WIDTH SPACE came right before each one: it draws nothing, but it is a word
 /// boundary (UAX #29 breaks on both sides of it), which Thai and Khmer write between words with
 /// no visible gap, so whole-word search still sees two words there.
-fn characters(page: &PageText, texts: &[String], divided: &[bool], reading: Hyphen) -> (Vec<(char, usize)>, Vec<bool>) {
+fn characters(page: &PageText, texts: &[Cow<'_, str>], divided: &[bool], reading: Hyphen) -> (Vec<(char, usize)>, Vec<bool>) {
     let mut chars: Vec<(char, usize)> = Vec::new();
     let mut zero_width_space: Vec<bool> = Vec::new();
     let mut pending_zero_width_space = false;

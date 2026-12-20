@@ -79,18 +79,21 @@ impl PdfCraftApp {
     /// Today's date and its PDF text (Preferences ▸ Date format), computed at most once an
     /// hour of the session clock — and again when the format, the date language or the
     /// interface language changed — instead of on every frame.
-    pub(crate) fn today_stamp(&mut self) -> ((i64, u32, u32), Result<String, String>) {
-        let key = (
-            self.session.now_secs().div_euclid(3600),
-            self.session.date_format().to_string(),
-            self.session.date_language().map(str::to_string),
-            i18n::current().code().to_string(),
-        );
-        if self.today_stamp.as_ref().is_none_or(|(k, _)| *k != key) {
-            let value = (self.session.today(), date_text_for_pdf(&self.session));
-            self.today_stamp = Some((key, value));
+    pub(crate) fn today_stamp(&mut self) -> ((i64, u32, u32), Result<std::sync::Arc<str>, String>) {
+        let session = &self.session;
+        let (hour, format, language, code) =
+            (session.now_secs().div_euclid(3600), session.date_format(), session.date_language(), i18n::current().code());
+        // Compare against the borrowed fields: building the key string copies only when stale.
+        let fresh = self.today_stamp.as_ref().is_some_and(|(k, _)| k.0 == hour && k.1 == format && k.2.as_deref() == language && k.3 == code);
+        if !fresh {
+            let value: ((i64, u32, u32), Result<std::sync::Arc<str>, String>) =
+                (session.today(), date_text_for_pdf(session).map(std::sync::Arc::from));
+            self.today_stamp = Some(((hour, format.to_owned(), language.map(str::to_owned), code.to_owned()), value));
         }
-        self.today_stamp.as_ref().map_or(((1970, 1, 1), Err(String::new())), |(_, v)| v.clone())
+        match self.today_stamp.as_ref() {
+            Some((_, (today, text))) => (*today, text.clone()),
+            None => ((1970, 1, 1), Err(String::new())),
+        }
     }
 }
 
@@ -242,7 +245,7 @@ struct PendingDestination {
 
 /// Today's date and its PDF text, plus the hour, format, date language and interface language
 /// they were computed from.
-type TodayStamp = ((i64, String, Option<String>, String), ((i64, u32, u32), Result<String, String>));
+type TodayStamp = ((i64, String, Option<String>, String), ((i64, u32, u32), Result<std::sync::Arc<str>, String>));
 
 pub struct PdfCraftApp {
     /// The app's services: jobs, files, settings sections, commands. Every queue is built from it.

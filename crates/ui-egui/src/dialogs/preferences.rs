@@ -268,7 +268,7 @@ impl Texts {
         };
         Self {
             auto_scale: i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &auto_percent.to_string())]),
-            reopen_last_session: i18n::t_brand("Reopen the files that were open when PDF Forge last closed"),
+            reopen_last_session: i18n::t_brand("Reopen the files that were open when PDF Forge last closed").to_string(),
             scale_ids: ui_scale::PRESETS.iter().map(|p| (p.to_string(), format!("{p}%"))).collect(),
             date_samples: DATE_FORMATS.iter().map(|f| sample(f)).collect(),
             date_follow: i18n::fmt(tl!("Same as interface ({language})"), &[("language", interface)]),

@@ -270,7 +270,8 @@ fn engine_unavailable_text(engine: EngineChoice) -> Option<String> {
         EngineChoice::Tesseract => crate::i18n::t(&why).to_string(),
         _ => crate::i18n::t_brand(
             "Text recognition isn't installed: its model files are missing. Reinstall PDF Forge, or set PDFCRAFT_MODELS to the folder that holds them.",
-        ),
+        )
+        .to_string(),
     })
 }
 

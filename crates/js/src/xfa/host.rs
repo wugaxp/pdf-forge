@@ -6,6 +6,11 @@ use std::sync::Arc;
 
 use super::{Context, HashMap, JsResult, Message, RefCell, error};
 
+/// Most node visits one run's instance removals may spend renumbering later instances. A
+/// removal renumbers every node of every later instance; without a budget, removing rows one by
+/// one is quadratic on a large form. A removal that would exceed what is left is refused whole.
+pub(super) const MAX_RENUMBERED: usize = MAX_NODES.saturating_mul(2);
+
 /// One node of the flattened form, shared by the JavaScript and FormCalc engines. Its text is
 /// shared (`Arc<str>`), so the copy each script starts from costs little: the scripts of one
 /// event start from the same flattened form until it changes (see [`XHost::new`]).
@@ -86,6 +91,8 @@ pub(crate) struct XHost {
     pub(crate) console: Vec<String>,
     pub(crate) doc: XfaDoc,
     pub(super) added: usize,
+    /// Nodes renumbered by instance removals in this run, against [`MAX_RENUMBERED`].
+    pub(super) renumbered: usize,
     /// Index of `this`.
     pub(crate) current: usize,
     /// Where the effect setting a property of an object is in `effects`, by (property, SOM):
@@ -140,6 +147,7 @@ impl XHost {
             console: Vec::new(),
             doc: doc.clone(),
             added: 0,
+            renumbered: 0,
             current,
             set_at: HashMap::new(),
             barrier: 0,

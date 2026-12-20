@@ -30,7 +30,7 @@ mod layers;
 mod prune;
 
 use layers::strip_hidden_layers;
-use prune::{clip_out, extgstate_font, prune_form_resources};
+use prune::{extgstate_font, prune_form_resources};
 pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns, unlink_undrawn};
 
 /// Fail closed when a reachable object still names a stream in `replaced` (one this pass
@@ -621,7 +621,7 @@ fn process_from(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<u8>], 
         processed.push((done.ops, done.changed));
     }
     if scope.mode == Mode::Apply {
-        clean_replacements(doc, resources, &original, &walk.clipped, &mut processed, scope.report);
+        clean_replacements(doc, resources, &original, &mut processed, scope.report);
     }
     walk.out.streams = processed.into_iter().zip(comment_edges).map(|((ops, changed), edges)| changed.then(|| piece_bytes(&ops, edges))).collect();
     walk.out
@@ -688,9 +688,6 @@ struct Walk {
     /// the stroke that ends it, so the path stays whole for the hit test, and they are written
     /// after it, kept even when the path goes.
     pending: Vec<Op>,
-    /// Painting operators written again under a clip that cuts the regions out: unchanged as
-    /// operators, but what they paint is no longer all there.
-    clipped: HashSet<usize>,
     out: Output,
 }
 
@@ -710,7 +707,6 @@ impl Walk {
             path_box: None,
             clip: false,
             pending: Vec::new(),
-            clipped: HashSet::new(),
             out: Output::default(),
         }
     }
@@ -749,7 +745,7 @@ impl Walk {
             }
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show_text(scope, op, piece),
             b"BI" => Self::inline_image(&self.gs, scope, &mut self.out, op, piece),
-            b"sh" if scope.mode == Mode::Apply => Self::shading(&self.gs, scope, &mut self.clipped, op, piece),
+            b"sh" => Self::shading(&self.gs, scope, &mut self.out, op, piece),
             b"Do" => self.draw_xobject(doc, scope, resources, op, piece),
             // `/Name scn` selects a pattern as the fill colour; numbers select a plain colour
             // and clear it. `cs` with a space other than /Pattern clears it too.
@@ -1067,16 +1063,20 @@ impl Walk {
         None
     }
 
-    /// A shading fills the current clip: the regions are clipped out. Removing hidden content has
-    /// no regions, so the shading and its name stay as they are.
-    fn shading(gs: &Gs, scope: &Scope<'_>, clipped: &mut HashSet<usize>, op: Op, piece: &mut Piece) -> Option<Op> {
-        let Some(c) = clip_out(scope.rects, &gs.ctm, [-1e6, -1e6, 1e6, 1e6]).filter(|c| !c.is_empty()) else { return Some(op) };
+    /// A shading fills the current clip: one whose clip can reach a region is removed (or counted,
+    /// when verifying). Clipping the regions out of it would keep the shading's data, and what it
+    /// drew under the mark, in the file. Removing hidden content has no regions, so the shading
+    /// and its name stay as they are.
+    fn shading(gs: &Gs, scope: &mut Scope<'_>, out: &mut Output, op: Op, piece: &mut Piece) -> Option<Op> {
+        if !scope.hits(gs.clip) {
+            return Some(op);
+        }
+        if scope.mode == Mode::Verify {
+            out.residue += 1;
+            return Some(op);
+        }
+        scope.report.shadings_removed += 1;
         piece.changed = true;
-        clipped.insert(op.span.start);
-        piece.ops.push(Op::new("q", vec![]));
-        piece.ops.extend(c);
-        piece.ops.push(op);
-        piece.ops.push(Op::new("Q", vec![]));
         None
     }
 
@@ -1092,15 +1092,8 @@ impl Walk {
 }
 
 /// Strip `/ActualText` (and `/Alt`, `/E`, `/T`) from the marked content around anything redaction
-/// removed, changed or `clipped`: the words they name may be among what is gone.
-fn clean_replacements(
-    doc: &Document,
-    resources: &Dict,
-    original: &[Op],
-    clipped: &HashSet<usize>,
-    processed: &mut [(Vec<Op>, bool)],
-    report: &mut Report,
-) {
+/// removed or changed: the words they name may be among what is gone.
+fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], processed: &mut [(Vec<Op>, bool)], report: &mut Report) {
     let originals: HashMap<usize, &Op> = original.iter().map(|op| (op.span.start, op)).collect();
     let unchanged: HashSet<usize> =
         processed.iter().flat_map(|(ops, _)| ops).filter(|op| originals.get(&op.span.start) == Some(op)).map(|op| op.span.start).collect();
@@ -1121,7 +1114,7 @@ fn clean_replacements(
         match op.op.as_slice() {
             b"BDC" | b"BMC" => stack.push((op.span.start, false)),
             b"EMC" => close(&mut stack, &mut affected),
-            _ if !unchanged.contains(&op.span.start) || clipped.contains(&op.span.start) => {
+            _ if !unchanged.contains(&op.span.start) => {
                 if let Some(top) = stack.last_mut() {
                     top.1 = true;
                 }
@@ -1209,9 +1202,13 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
                         }
                         None => {
                             // The metrics box is a second test: the union's overlap threshold is
-                            // wider than a narrow glyph's own.
+                            // wider than a narrow glyph's own. A glyph it removes must be
+                            // attributed to the regions it is under, or the proof misses it.
                             rects = scope.glyph_rects(b, origin);
-                            !rects.is_empty() || !scope.glyph_rects(metrics, origin).is_empty()
+                            if rects.is_empty() {
+                                rects = scope.glyph_rects(metrics, origin);
+                            }
+                            !rects.is_empty()
                         }
                     };
                     if scope.mode == Mode::Apply && scope.hidden_text.is_none() {

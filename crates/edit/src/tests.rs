@@ -8229,6 +8229,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
         let p = &pdfcraft_model::pages(&doc)[page];
         let res = doc.resolve(p.dict.get(b"Resources").unwrap());
         let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().unwrap().clone();
+        assert!(fonts.iter().any(|(k, _)| k.starts_with(b"PCHelv")), "the mark's standard face stays");
         let thai: Vec<_> = fonts.iter().filter(|(k, _)| k.starts_with(b"PCTh")).map(|(k, v)| (k.clone(), v.clone())).collect();
         assert_eq!(thai.len(), 2, "the footer's fonts and the watermark's");
         let mut mapped = String::new();
@@ -11231,6 +11232,12 @@ fn printer_marks_are_drawn_outside_the_trim_box_and_removable() {
     let p2 = page_list(&doc)[1].clone();
     let media: Vec<f64> = p2.dict.get(b"MediaBox").and_then(|m| m.as_array()).unwrap().iter().filter_map(|v| v.as_f64()).collect();
     assert_eq!(media, vec![-36.0, -36.0, 636.0, 836.0]);
+    // The crop box grows only where the marks need it, staying inside the widened media box.
+    let crop: Vec<f64> = p2.dict.get(b"CropBox").and_then(|m| m.as_array()).unwrap().iter().filter_map(|v| v.as_f64()).collect();
+    assert!(
+        crop[0] > media[0] && crop[1] > media[1] && crop[2] < media[2] && crop[3] < media[3],
+        "the crop box is not the whole widened media box: {crop:?}"
+    );
     // Again with replace: still one set of marks per page; without replace, two.
     add_printer_marks(&mut doc, &[0], &marks, true).unwrap();
     assert_eq!(page_content_text(&doc, 0).matches("/PCMark /PrinterMarks").count(), 1);
@@ -11303,6 +11310,73 @@ fn colours_are_converted_to_gray_rgb_and_cmyk() {
     let t = flat(&page_content_bytes(&rgbd, 0));
     assert!(t.contains("1 0 0 rg 30 30 20 20 re f"), "{t}");
     assert!(t.contains("1 0 0 rg 10 10 50 50 re f"), "already RGB, kept: {t}");
+}
+
+/// Content that does not parse exactly is refused, not rewritten with the unreadable parts
+/// silently left out.
+#[test]
+fn colour_and_hairline_rewrites_refuse_unreadable_content() {
+    use crate::convert_colours::{ConvertColours, convert_colours};
+    let mut doc = fixture();
+    let page = page_list(&doc)[0].clone();
+    let c = doc.add(Object::Stream(Stream::flate(Dict::new(), b"1 0 0 rg ) 0 0 10 10 re f 0 w 0 0 m 10 0 l S")));
+    doc.update_dict(page.obj, |d| d.set(b"Contents".to_vec(), Object::Ref(c))).unwrap();
+    let mut no_images = |_: &Document, _: &Stream, _: crate::convert_colours::ColourTarget| None;
+    let before = page_content_bytes(&doc, 0);
+    let err = convert_colours(&mut doc, &[0], &ConvertColours::default(), &mut no_images).unwrap_err();
+    assert!(err.to_string().contains("could not read exactly"), "{err}");
+    let err = fix_hairlines(&mut doc, &[0], &Hairlines::default()).unwrap_err();
+    assert!(err.to_string().contains("could not read exactly"), "{err}");
+    assert_eq!(page_content_bytes(&doc, 0), before, "nothing was rewritten");
+}
+
+/// Indexed lookup tables are read only as far as the highest index reaches, and every copy of
+/// the colour space shares the one table.
+#[test]
+fn indexed_lookup_tables_are_shared_and_bounded() {
+    use crate::colour::{Space, space_of};
+    let doc = fixture();
+    let mut cs = Dict::new();
+    let table: Vec<u8> = [255u8, 0, 0, 0, 255, 0].into_iter().chain(std::iter::repeat_n(7u8, 1 << 20)).collect();
+    cs.set(
+        b"Idx".to_vec(),
+        Object::Array(vec![
+            Object::name("Indexed"),
+            Object::name("DeviceRGB"),
+            Object::Int(1),
+            Object::String(pdfcraft_cos::PdfString::literal(table)),
+        ]),
+    );
+    let space = space_of(&doc, &Object::name("Idx"), &cs, 0);
+    let Space::Indexed { table, .. } = &space else { panic!("indexed") };
+    assert_eq!(&**table, &[255, 0, 0, 0, 255, 0], "only the entries hival 1 names are kept");
+    let copy = space.clone();
+    let Space::Indexed { table: copied, .. } = &copy else { panic!("indexed copy") };
+    assert!(std::sync::Arc::ptr_eq(table, copied), "copies of the space share its table");
+    // A stream table decodes within what the index reaches: one that fits is read, one that
+    // would decode past the bound is refused instead of inflated whole.
+    cs.set(
+        b"Stm".to_vec(),
+        Object::Array(vec![
+            Object::name("Indexed"),
+            Object::name("DeviceRGB"),
+            Object::Int(1),
+            Object::Stream(Stream::flate(Dict::new(), &[1u8; 6])),
+        ]),
+    );
+    let Space::Indexed { table, .. } = space_of(&doc, &Object::name("Stm"), &cs, 0) else { panic!("indexed stream") };
+    assert_eq!(&*table, &[1u8; 6]);
+    cs.set(
+        b"Big".to_vec(),
+        Object::Array(vec![
+            Object::name("Indexed"),
+            Object::name("DeviceRGB"),
+            Object::Int(1),
+            Object::Stream(Stream::flate(Dict::new(), &[1u8; 1 << 20])),
+        ]),
+    );
+    let Space::Indexed { table, .. } = space_of(&doc, &Object::name("Big"), &cs, 0) else { panic!("indexed big stream") };
+    assert!(table.is_empty(), "a stream over the bound is not inflated");
 }
 
 /// Fix hairlines: zero-width strokes and strokes thinner than the threshold on

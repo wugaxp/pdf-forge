@@ -2,11 +2,11 @@ use std::collections::HashSet;
 
 use super::host::host;
 use super::instances::instance_manager;
-use super::model::{MAX_DEPTH, XfaDoc, XfaEffect, XfaEvent, clip, payload, reset_names};
+use super::model::{MAX_DEPTH, XfaDoc, XfaEffect, XfaEvent, payload, reset_names};
 use super::nodes::{node_index, node_object, noop, resolve_som, resolver, sink};
 use super::{
     Attribute, Context, JsResult, JsString, JsValue, NativeFunction, ObjectInitializer, arg, data_object, function, js_string, platform, printd,
-    printf, printx, s, scand, text,
+    printf, printx, s, scand,
 };
 
 // ── xfa.host, xfa.layout, xfa.event, app, console ───────────────────────────────────────────
@@ -65,7 +65,7 @@ fn app_alert(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
 /// `xfa.host.resetData(names)`: asks to reset the comma-separated fields, or every field when
 /// the list is empty.
 fn reset_data(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let list = text(&arg(args, 0), ctx)?;
+    let list = crate::host::text_with_budget(&arg(args, 0), ctx, super::MAX_PAYLOAD, "reset list exceeds the text limit")?;
     effect(ctx, XfaEffect::ResetData(reset_names(&list)))?;
     Ok(JsValue::undefined())
 }
@@ -84,7 +84,7 @@ fn beep(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
 
 /// `xfa.host.gotoURL(url)` and `app.launchURL(url)`: ask to open the URL.
 fn goto_url(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let u = text(&arg(args, 0), ctx)?;
+    let u = crate::host::text_line(&arg(args, 0), ctx)?;
     effect(ctx, XfaEffect::LaunchUrl(u))?;
     Ok(JsValue::undefined())
 }
@@ -100,7 +100,7 @@ fn set_focus(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
             host(ctx)?.borrow().nodes.get(i).map(|n| n.som.to_string()).unwrap_or_default()
         }
         _ => {
-            let expr = text(&target, ctx)?;
+            let expr = crate::host::text_with_budget(&target, ctx, super::MAX_PAYLOAD, "focus target exceeds the text limit")?;
             let h = host(ctx)?.borrow();
             let found = resolve_som(&h, h.current, &expr);
             found.first().and_then(|i| h.nodes.get(*i)).map(|n| n.som.to_string()).unwrap_or(expr)
@@ -113,7 +113,7 @@ fn set_focus(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
 /// `app.execMenuItem(name)`: the effect for the request the shared menu table gives the name
 /// (Save opens Save As too); an unknown name does nothing.
 fn exec_menu_item(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let item = text(&arg(args, 0), ctx)?;
+    let item = crate::host::text_line(&arg(args, 0), ctx)?;
     match crate::menu_item(&item) {
         Some(crate::Request::SaveAs) => effect(ctx, XfaEffect::SaveAs)?,
         Some(crate::Request::Print) => effect(ctx, XfaEffect::Print)?,
@@ -139,7 +139,7 @@ pub(super) fn relayout(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResul
 /// `console.println(…)`: adds the line, cut to [`MAX_LINE`] characters, to the run's console
 /// output.
 fn console_println(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let m = clip(text(&arg(args, 0), ctx)?);
+    let m = crate::host::text_line(&arg(args, 0), ctx)?;
     host(ctx)?.borrow_mut().print(m);
     Ok(JsValue::undefined())
 }

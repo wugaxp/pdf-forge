@@ -728,7 +728,7 @@ impl OcrJob {
             match steps.next_page() {
                 None => break,
                 Some(Err(skipped)) => out.push(skipped),
-                Some(Ok(shot)) => out.push(shot.read(recognizers)),
+                Some(Ok(mut shot)) => out.push(shot.read(recognizers)),
             }
         }
         progress(total, total);
@@ -880,8 +880,8 @@ impl OcrShot {
     }
 
     /// Recognise the image with `recognizers` (per the job's strategy) and place the words.
-    pub fn read(&self, recognizers: &Recognizers) -> OcrPage {
-        let Some(image) = &self.image else { return self.place(Err("the page's image was handed to another reader".into())) };
+    pub fn read(&mut self, recognizers: &Recognizers) -> OcrPage {
+        let Some(image) = self.image.as_mut() else { return self.place(Err("the page's image was handed to another reader".into())) };
         let outcome = pdfcraft_ocr::recognize_with_strategy(
             recognizers.primary.as_ref(),
             recognizers.secondary.as_deref(),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::host::{HNode, XHost, host};
+use super::host::{HNode, MAX_RENUMBERED, XHost, host};
 use super::model::{MAX_ADDED, MAX_DEPTH, MAX_NODES, XfaEffect};
 use super::nodes::{instances, node_object};
 use super::{Attribute, Context, JsArray, JsObject, JsResult, JsValue, NativeFunction, ObjectInitializer, arg, function, js_string, s, text};
@@ -112,12 +112,11 @@ fn renumber(h: &mut XHost, idx: usize, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
-    let (parent_som, name, index, kids) = {
+    let (som, kids) = {
         let Some(n) = h.nodes.get(idx) else { return };
-        let parent_som = n.parent.and_then(|p| h.nodes.get(p)).map(|p| p.som.to_string()).unwrap_or_default();
-        (parent_som, n.name.clone(), n.index, n.children.clone())
+        let parent_som = n.parent.and_then(|p| h.nodes.get(p)).map_or("", |p| p.som.as_ref());
+        (child_som(parent_som, &n.name, n.index), n.children.clone())
     };
-    let som = child_som(parent_som, &name, index);
     if let Some(n) = h.nodes.get_mut(idx) {
         n.som = som.into();
     }
@@ -127,14 +126,26 @@ fn renumber(h: &mut XHost, idx: usize, depth: usize) {
 }
 
 /// The SOM of instance `index` of the node `name` under a parent at `parent_som`.
-fn child_som(parent_som: String, name: &str, index: usize) -> String {
+fn child_som(parent_som: &str, name: &str, index: usize) -> String {
     if name.starts_with('#') || name.is_empty() {
-        parent_som
+        parent_som.to_owned()
     } else if parent_som.is_empty() {
         format!("{name}[{index}]")
     } else {
         format!("{parent_som}.{name}[{index}]")
     }
+}
+
+/// Counts `idx`'s subtree as [`renumber`] visits it (depth-first, under [`MAX_DEPTH`]) against
+/// `left`; returns false when the subtree needs more nodes than remain, stopping at the budget.
+fn subtree_within(h: &XHost, idx: usize, depth: usize, left: &mut usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    let Some(n) = h.nodes.get(idx) else { return true };
+    let Some(slot) = left.checked_sub(1) else { return false };
+    *left = slot;
+    n.children.iter().copied().all(|k| subtree_within(h, k, depth + 1, left))
 }
 
 /// Bytes a copy of `src`'s subtree keeps: a node, its name and its SOM (the copy's SOMs differ
@@ -222,9 +233,11 @@ impl XHost {
             return None;
         }
         // The copy's SOM, as `renumber` will give it, so its effect is reserved before the copy.
-        let name = h.nodes.get(first).map(|n| n.name.to_string()).unwrap_or_default();
-        let parent_som = h.nodes.get(parent).map(|p| p.som.to_string()).unwrap_or_default();
-        let som = child_som(parent_som, &name, live.len());
+        let som = {
+            let name = h.nodes.get(first).map(|n| n.name.as_ref()).unwrap_or("");
+            let parent_som = h.nodes.get(parent).map(|p| p.som.as_ref()).unwrap_or("");
+            child_som(parent_som, name, live.len())
+        };
         // The copy's nodes, their names and SOMs, are charged to the run's byte budget before
         // they are made: a subtree with long names must not be copied past it.
         let copied = subtree_bytes(h, first, 0);
@@ -281,10 +294,18 @@ impl XHost {
         if live.len() <= min {
             return;
         }
+        // Every later instance is renumbered in full: charge those node visits to the run's
+        // renumbering budget before changing anything, refusing a removal that would exceed it.
+        let remaining = MAX_RENUMBERED.saturating_sub(h.renumbered);
+        let mut left = remaining;
+        if !live.iter().skip(i + 1).all(|&inst| subtree_within(h, inst, 0, &mut left)) {
+            return;
+        }
         let som = h.nodes.get(gone).map(|n| n.som.to_string()).unwrap_or_default();
         if !h.reserve(&XfaEffect::RemoveInstance { som: String::new() }, som.len()) {
             return;
         }
+        h.renumbered = h.renumbered.saturating_add(remaining - left);
         if let Some(n) = h.nodes.get_mut(gone) {
             n.gone = true;
         }

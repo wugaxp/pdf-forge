@@ -6,6 +6,8 @@
 //! its name; clicks select fields instead of filling them in, as in Acrobat. The pointer work is
 //! [`tool::PrepareTool`]; this module keeps the selection, the field tools and the pure geometry.
 
+use std::collections::{HashMap, HashSet};
+
 use craft::behavior::geometry::MoveGesture;
 use craft::behavior::item_marquee::MarqueeSelect;
 use egui::{Pos2, Rect, vec2};
@@ -322,7 +324,13 @@ impl Arrange {
 
 /// The edits that arrange the selected widgets (user space; the anchor stays put).
 pub fn arrange(form: &[FormField], anchor: &(String, usize), others: &[(String, usize)], op: Arrange) -> Option<Edit> {
-    let rect_of = |k: &(String, usize)| form.iter().find(|f| f.name == k.0).and_then(|f| f.widgets.get(k.1)).map(|w| w.rect);
+    // A form can hold thousands of fields and several can be selected: one index makes finding a
+    // selected widget's field O(1). First match wins, as the linear search did.
+    let mut by_name: HashMap<&str, &FormField> = HashMap::with_capacity(form.len());
+    for f in form {
+        by_name.entry(f.name.as_str()).or_insert(f);
+    }
+    let rect_of = |k: &(String, usize)| by_name.get(k.0.as_str()).and_then(|f| f.widgets.get(k.1)).map(|w| w.rect);
     let a = rect_of(anchor)?;
     let mut items: Vec<((String, usize), [f64; 4])> = others.iter().filter_map(|k| rect_of(k).map(|r| (k.clone(), r))).collect();
     if items.is_empty() {
@@ -394,9 +402,11 @@ pub(crate) fn delete_selected(session: &mut PageSession) -> Option<Edit> {
 
 pub(crate) fn delete_selected_from(prepare: &mut PrepareView) -> Option<Edit> {
     let first = prepare.selected.take()?;
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+    seen.insert(first.clone());
     let mut picked = vec![first];
     for w in std::mem::take(&mut prepare.also) {
-        if !picked.contains(&w) {
+        if seen.insert(w.clone()) {
             picked.push(w);
         }
     }
@@ -420,7 +430,11 @@ pub(crate) fn select_all(view: &mut DocView, form: &[FormField]) {
 
 /// After an Add field edit: select the new field (the form's last).
 pub(crate) fn after_refresh(session: &mut PageSession, form: &[FormField]) {
-    session.prepare.also.retain(|(name, wi)| form.iter().any(|f| &f.name == name && *wi < f.widgets.len()));
+    let mut widgets: HashMap<&str, usize> = HashMap::with_capacity(form.len());
+    for f in form {
+        widgets.entry(f.name.as_str()).or_insert(f.widgets.len());
+    }
+    session.prepare.also.retain(|(name, wi)| widgets.get(name.as_str()).is_some_and(|&len| *wi < len));
     if let Some(n) = session.prepare.select_added.take() {
         if form.len() > n
             && let Some(f) = form.last()

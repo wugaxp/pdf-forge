@@ -11,7 +11,7 @@ use pdfcraft_cos::{Dict, Document, Object};
 use pdfcraft_fonts::{literal, win_ansi};
 
 use crate::marks::{MarkKind, n};
-use crate::place::{END, add_resources, begin, check, page_list, place};
+use crate::place::{END, add_resources, begin, check, live_page, page_list, place};
 use crate::{EditError, remove_marks};
 
 /// Which marks, and how heavy.
@@ -257,7 +257,9 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
     let count = all.len();
     let mut widened = Vec::new();
     for &i in pages {
-        let [media, crop, bleed, trim, art] = pdfcraft_organize_boxes(doc, i)?;
+        let Some(walk) = all.get(i) else { return Err(EditError::NoSuchPage(i)) };
+        let page = live_page(doc, walk);
+        let [media, crop, bleed, trim, art] = pdfcraft_organize_boxes(doc, &page);
         let side = side_reach(marks, trim, bleed);
         let needed = [trim[0] - side[0], trim[1] - side[1], trim[2] + side[2], trim[3] + side[3]];
         let within = |b: [f64; 4]| b[0] <= needed[0] && b[1] <= needed[1] && b[2] >= needed[2] && b[3] >= needed[3];
@@ -279,18 +281,16 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
             if new_media.is_some_and(|m| m[2] - m[0] > MAX_PAGE_SIDE || m[3] - m[1] > MAX_PAGE_SIDE) {
                 return Err(EditError::Invalid(format!("page {} would be wider than the {MAX_PAGE_SIDE} points a PDF page can be", i + 1)));
             }
-            // Without a wider media box, only the crop box grows, to the marks and no further than the media box.
-            let new_crop = match new_media {
-                Some(m) => m,
-                None => [
-                    crop[0].min(needed[0]).max(media[0]),
-                    crop[1].min(needed[1]).max(media[1]),
-                    crop[2].max(needed[2]).min(media[2]),
-                    crop[3].max(needed[3]).min(media[3]),
-                ],
-            };
+            // The crop box grows only on the sides the marks need, and only within the media box
+            // (the new one when it widened): a smaller crop box keeps its visible/print area.
+            let within_box = new_media.unwrap_or(media);
+            let new_crop = [
+                crop[0].min(needed[0]).max(within_box[0]),
+                crop[1].min(needed[1]).max(within_box[1]),
+                crop[2].max(needed[2]).min(within_box[2]),
+                crop[3].max(needed[3]).min(within_box[3]),
+            ];
             let rect = |r: [f64; 4]| Object::Array(r.iter().map(|v| Object::Real(*v)).collect());
-            let page = page_list(doc)[i].clone();
             doc.update_dict(page.obj, |d| {
                 if let Some(m) = new_media {
                     d.set(b"MediaBox".to_vec(), rect(m));
@@ -306,18 +306,16 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
             })?;
             widened.push(i);
         }
-        let page = page_list(doc)[i].clone();
         let content = marks.content(trim, bleed, i + 1, count);
         let body = format!("{}{}{}", begin(MarkKind::PrinterMarks, "PrinterMarks", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), content, END);
         add_resources(doc, &page, None, Some(body.as_bytes()))?;
-        let page = page_list(doc)[i].clone();
-        // add_resources gave the page resources of its own.
-        let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+        // add_resources wrote the page's own resources; extend those, not the page walk's copy.
+        let live = doc.get(page.obj);
+        let mut res = live.as_dict().and_then(|d| d.get(b"Resources")).map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
         let mut spaces = res.get(b"ColorSpace").map(|c| doc.resolve(c)).and_then(|c| c.as_dict().cloned()).unwrap_or_default();
         spaces.set(REGISTRATION.as_bytes().to_vec(), registration());
         res.set(b"ColorSpace".to_vec(), Object::Dict(spaces));
         doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
-        let page = page_list(doc)[i].clone();
         place(doc, &page, MarkKind::PrinterMarks, body.into_bytes(), false)?;
     }
     Ok(widened)
@@ -325,8 +323,7 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
 
 /// A page's boxes: media, crop, bleed, trim, art (each inherited or falling back as the
 /// standard says), without depending on the organize crate.
-fn pdfcraft_organize_boxes(doc: &Document, page: usize) -> Result<[[f64; 4]; 5], EditError> {
-    let p = page_list(doc).get(page).cloned().ok_or_else(|| EditError::Invalid(format!("page {} does not exist", page + 1)))?;
+fn pdfcraft_organize_boxes(doc: &Document, p: &pdfcraft_model::Page) -> [[f64; 4]; 5] {
     let rect = |k: &[u8]| -> Option<[f64; 4]> {
         let a = p.dict.get(k).map(|o| doc.resolve(o))?;
         let v: Vec<f64> = a.as_array()?.iter().filter_map(|x| doc.resolve(x).as_f64()).collect();
@@ -336,5 +333,5 @@ fn pdfcraft_organize_boxes(doc: &Document, page: usize) -> Result<[[f64; 4]; 5],
     let clip = |r: [f64; 4]| [r[0].max(media[0]), r[1].max(media[1]), r[2].min(media[2]), r[3].min(media[3])];
     let crop = rect(b"CropBox").map(clip).unwrap_or(media);
     let (bleed, trim, art) = (rect(b"BleedBox").map(clip), rect(b"TrimBox").map(clip), rect(b"ArtBox").map(clip));
-    Ok([media, crop, bleed.unwrap_or(crop), trim.unwrap_or(crop), art.unwrap_or(crop)])
+    [media, crop, bleed.unwrap_or(crop), trim.unwrap_or(crop), art.unwrap_or(crop)]
 }

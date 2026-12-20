@@ -122,10 +122,16 @@ mod native {
         /// with a fault in the engine). `Err`: it could not start.
         fn worker(&mut self) -> Result<&mut Worker, String> {
             if self.worker.is_none() {
+                let Some(slot) = crate::run::script_slot() else {
+                    let why = "too many scripts are still running; close the document and try again".to_string();
+                    self.dead = Some(why.clone());
+                    return Err(why);
+                };
                 let (to, inbox) = channel::<Box<Script>>();
                 let (reply, from) = channel::<Reply>();
                 let doc = self.doc.clone();
                 let spawned = std::thread::Builder::new().name("pdfcraft-xfa-session".into()).stack_size(crate::SCRIPT_STACK).spawn(move || {
+                    let _slot = slot;
                     crate::xfa::warm_up();
                     // The caller is gone when a send fails: nothing to report then.
                     let _ = reply.send(Reply::Ready);

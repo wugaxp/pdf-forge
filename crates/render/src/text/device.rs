@@ -439,7 +439,22 @@ impl TextDevice {
 /// ffl glyphs to "LATIN SMALL LETTER F … I"). Nothing else is normalised. The glyph keeps its one
 /// box: the PDF gives no position for the letters inside it.
 pub(super) fn ligature_letters(text: String) -> String {
-    let letters = |c: char| match c {
+    if !text.chars().any(|c| ligature_of(c).is_some()) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match ligature_of(c) {
+            Some(s) => out.push_str(s),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// The letters a Latin compatibility ligature (U+FB00–U+FB06) stands for, if `c` is one.
+pub(super) fn ligature_of(c: char) -> Option<&'static str> {
+    match c {
         '\u{FB00}' => Some("ff"),
         '\u{FB01}' => Some("fi"),
         '\u{FB02}' => Some("fl"),
@@ -447,18 +462,7 @@ pub(super) fn ligature_letters(text: String) -> String {
         '\u{FB04}' => Some("ffl"),
         '\u{FB05}' | '\u{FB06}' => Some("st"),
         _ => None,
-    };
-    if !text.chars().any(|c| letters(c).is_some()) {
-        return text;
     }
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match letters(c) {
-            Some(s) => out.push_str(s),
-            None => out.push(c),
-        }
-    }
-    out
 }
 
 /// Whether `PDFCRAFT_TEXT_DEBUG` is set. `draw_glyph` runs once per glyph and `getenv` scans the
@@ -643,13 +647,14 @@ impl<'a> Device<'a> for TextDevice {
 }
 
 /// Extract the text of one page. Panics inside the interpreter are the caller's to catch.
+#[cfg(test)]
 pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> Option<PageText> {
     extract_page_filtered(pdf, page, settings, TextFilter::default()).ok()
 }
 
 pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &InterpreterSettings, filter: TextFilter) -> Result<PageText, String> {
     let pages = pdf.pages();
-    let p = pages.get(page).ok_or("the page could not be read")?;
+    let p = pages.get(page).ok_or_else(|| format!("page {} does not exist", page.saturating_add(1)))?;
     let (w, h) = p.render_dimensions();
     let cache = InterpreterCache::new();
     // Annotation appearances are included: form-field values and comment text are searchable,

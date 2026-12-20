@@ -708,14 +708,18 @@ impl PdfCraftApp {
     /// Save the accessibility report (HTML) for the last check, checking first if needed.
     pub fn show_accessibility_report(&mut self) {
         let Some((_, id)) = self.active_ids() else { return };
-        if !self.a11y.report.as_ref().is_some_and(|(d, _)| *d == id) {
+        let generation = self.session.get(id).map(|d| d.edit_generation());
+        // A report of another document, or of this one before later edits, is no report to save.
+        let current = self.a11y.report.as_ref().is_some_and(|(d, _)| *d == id) && generation.is_some() && self.a11y.report_generation == generation;
+        if !current {
             let create = std::mem::replace(&mut self.a11y_options.create_report, false);
             self.run_accessibility_check();
             self.a11y_options.create_report = create;
             // The check is still running on the worker thread: write the report when it lands.
             self.a11y.report_when_done |= self.a11y.checking;
         }
-        let Some((_, report)) = self.a11y.report.as_ref().filter(|(d, _)| *d == id) else { return };
+        let generation = self.session.get(id).map(|d| d.edit_generation());
+        let Some((_, report)) = self.a11y.report.as_ref().filter(|(d, _)| *d == id && self.a11y.report_generation == generation) else { return };
         let Some(doc) = self.session.get(id) else { return };
         let (y, m, d) = self.session.today();
         // The saved report reads the way the interface reads, down to its `lang` attribute.
@@ -1128,6 +1132,45 @@ mod tests {
             app.a11y.report_generation,
             Some(app.session.get(id).unwrap().edit_generation()),
             "the report now describes the document as it was"
+        );
+    }
+
+    /// Saving the report after an edit checks the document again instead of writing the old
+    /// report: a report of an earlier generation describes the document as it was.
+    #[test]
+    fn the_saved_report_is_never_written_stale() {
+        let mut app = app_with(20);
+        let ctx = egui::Context::default();
+        app.run_accessibility_check();
+        assert!(app.a11y.checking, "a large document checks off the UI thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.a11y.report.is_none() {
+            app.poll_a11y();
+            assert!(std::time::Instant::now() < deadline, "the check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let id = app.views[0].id;
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::InsertBlankPage { at: 1, width: 200.0, height: 100.0 }));
+        assert_ne!(
+            app.a11y.report_generation,
+            Some(app.session.get(id).unwrap().edit_generation()),
+            "the report now describes the document as it was"
+        );
+        // Saving the report asks for a fresh check instead of writing the stale report.
+        app.show_accessibility_report();
+        assert!(app.a11y.checking, "a stale report starts a new check");
+        assert!(app.a11y.report_when_done, "and writes the report when it lands");
+        // Do not open the save picker when the check lands: only the recheck is under test.
+        app.a11y.report_when_done = false;
+        while app.a11y.checking {
+            app.poll_a11y();
+            assert!(std::time::Instant::now() < deadline, "the recheck never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.a11y.report_generation,
+            Some(app.session.get(id).unwrap().edit_generation()),
+            "the report to save now describes the document as it stands"
         );
     }
 

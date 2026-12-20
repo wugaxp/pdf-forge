@@ -113,7 +113,21 @@ pub(crate) fn signatures_of(
     trust: &TrustStore,
     cache: &pdfcraft_sign::DigestCache,
 ) -> Vec<SignatureInfo> {
+    #[cfg(test)]
+    SIGNATURE_LISTS.with(|n| n.set(n.get().saturating_add(1)));
     pdfcraft_sign::pdf::list_cached(cos, bytes, trust, cache)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Signature listings run on this test thread, for tests that assert one was skipped.
+    static SIGNATURE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many signature listings ran on this test thread.
+#[cfg(test)]
+pub(crate) fn signature_lists() -> usize {
+    SIGNATURE_LISTS.with(|n| n.get())
 }
 
 /// Validate the signature fields of `editor`'s working state (written as `bytes`). While that

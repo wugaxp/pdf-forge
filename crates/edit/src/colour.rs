@@ -5,6 +5,8 @@
 //! (exponential) tint transform into the alternate space; a sampled or PostScript tint function,
 //! or a pattern, falls back to a plain darkness so nothing reads as the wrong hue.
 
+use std::sync::Arc;
+
 use pdfcraft_cos::{Dict, Document, Object};
 
 /// A colour space as far as a fill colour needs it.
@@ -20,7 +22,8 @@ pub(crate) enum Space {
     Indexed {
         base: Box<Space>,
         hival: usize,
-        table: Vec<u8>,
+        /// The lookup table, shared by every copy of the space; at most `(hival + 1)` entries.
+        table: Arc<[u8]>,
     },
     /// Separation and DeviceN: the number of inputs, the alternate space, and the tint
     /// transform when it is a Type 2 function (C0, C1, N).
@@ -99,13 +102,21 @@ pub(crate) fn space_of(doc: &Document, operand: &Object, cs_res: &Dict, depth: u
                 b"Indexed" | b"I" => {
                     let base = a.get(1).map(|b| space_of(doc, b, cs_res, depth + 1)).unwrap_or(Space::Rgb);
                     let hival = a.get(2).and_then(|h| doc.resolve(h).as_f64()).unwrap_or(0.0).clamp(0.0, 255.0) as usize;
-                    let table = match a.get(3).map(|t| doc.resolve(t)) {
+                    // A lookup table is read only as far as the highest index can reach (ISO
+                    // 32000-2 §8.6.6.3): `(hival + 1) * components` bytes, never a whole
+                    // possibly huge stream (and the shared table is not copied per `q`/`cs`).
+                    let needed = hival.saturating_add(1).saturating_mul(base.components().max(1));
+                    let table: Arc<[u8]> = match a.get(3).map(|t| doc.resolve(t)) {
                         Some(t) => match &*t {
-                            Object::String(s) => s.bytes.clone(),
-                            Object::Stream(st) => st.decoded().unwrap_or_default(),
-                            _ => Vec::new(),
+                            Object::String(s) => Arc::from(&s.bytes[..s.bytes.len().min(needed)]),
+                            Object::Stream(st) => {
+                                let mut bytes = st.decoded_within(needed).unwrap_or_default();
+                                bytes.truncate(needed);
+                                Arc::from(bytes)
+                            }
+                            _ => Arc::from(Vec::new()),
                         },
-                        None => Vec::new(),
+                        None => Arc::from(Vec::new()),
                     };
                     Space::Indexed { base: Box::new(base), hival, table }
                 }

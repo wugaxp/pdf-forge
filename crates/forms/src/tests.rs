@@ -5703,6 +5703,37 @@ fn inherited_and_widget_password_values_are_cleared() {
     assert!(has_v(&doc, 10), "a shared ancestor keeps its value");
 }
 
+/// #3943 review: a field tree can name a kid only through `/Kids`, without the kid pointing
+/// `/Parent` back (ISO 32000-2 §12.7.4.2). A password field inherits the flag and value from that
+/// parent, and clearing removes the parent's value too; a parent shared with a plain field keeps
+/// it for the plain field.
+#[test]
+fn a_kids_only_parent_password_value_is_cleared() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),                            // 1
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),            // 2
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 8 0 R 9 0 R] >>".into(),                  // 3
+        "<< /Fields [5 0 R 7 0 R] /DA (/Helv 0 Tf 0 g) >>".into(),                             // 4
+        "<< /T (grp) /FT /Tx /Ff 8192 /V (secret4) /Kids [6 0 R] >>".into(),                   // 5 flag and value inherited through /Kids only
+        "<< /Type /Annot /Subtype /Widget /T (pin) /Rect [50 700 150 720] /P 3 0 R >>".into(), // 6 names no /Parent
+        "<< /T (shared) /V (shared4) /Kids [8 0 R 9 0 R] >>".into(),                           // 7 shared through /Kids only
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (pw) /Ff 8192 /Rect [50 650 150 670] /P 3 0 R >>".into(), // 8
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (plain) /Rect [50 600 150 620] /P 3 0 R >>".into(), // 9
+    ];
+    let mut doc = document(&objs);
+    let value = |doc: &Document, n: &str| fields(doc).into_iter().find(|f| f.name == n).map(|f| f.value).unwrap_or_default();
+    assert_eq!(value(&doc, "pin"), ["secret4"], "inherited through /Kids before");
+    assert_eq!(value(&doc, "pw"), ["shared4"], "inherited through /Kids before");
+    assert_eq!(clear_password_values(&mut doc).unwrap(), 2);
+    assert!(!has_password_values(&doc));
+    assert!(value(&doc, "pin").iter().all(|v| v.is_empty()), "the password value is gone");
+    assert!(value(&doc, "pw").iter().all(|v| v.is_empty()), "the password field stops inheriting the shared value");
+    assert_eq!(value(&doc, "plain"), ["shared4"], "the plain field keeps the shared value");
+    let has_v = |doc: &Document, n: u32| doc.get(pdfcraft_cos::ObjRef { num: n, generation: 0 }).as_dict().is_some_and(|d| d.get(b"V").is_some());
+    assert!(!has_v(&doc, 5), "a /Kids-only password parent loses its value");
+    assert!(has_v(&doc, 7), "a shared /Kids parent keeps its value");
+}
+
 /// #3943 review: a cleared password field saves as Acrobat saves it (black-box test). One with a
 /// default value gets it back, and its appearance shows as many masking characters as the
 /// default has, not as the typed password had; one without is left empty and draws none. The

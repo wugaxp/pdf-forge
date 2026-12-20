@@ -109,6 +109,11 @@ impl Path {
     /// drawn in, and its extent along a page direction is that direction's length under the
     /// transposed matrix, so a non-uniform scale widens only the strokes it stretches across.
     fn stroked_rect(&self, gs: &Gs) -> Option<[f64; 4]> {
+        // A clip or a change of space part way through the path leaves where the stroke lands
+        // unknown: it is not counted, as a fill under the same path is not.
+        if self.unreadable {
+            return None;
+        }
         const EPS: f64 = 1e-6;
         let (pts, _) = self.lines.as_ref()?;
         let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;

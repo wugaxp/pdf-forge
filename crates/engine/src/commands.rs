@@ -9,6 +9,9 @@
 //! View-local keys (zoom, page navigation, find-next) stay with the document view. They act on
 //! view state, not on the document.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::{DocId, Session};
 
 /// When a command can run.
@@ -249,7 +252,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("edit.copy", "Copy", EDIT, None, Copying, "copy"),
     // Comments travel between documents as XFDF (M14): ⌘C with comments selected copies them,
     // ⌘V pastes the copies onto the current page; the strip's Copy/Paste in the menus too.
-    c("comment.copy", "Copy comments", EDIT, None, Document, "copy"),
+    c("comment.copy", "Copy comments", EDIT, None, Copying, "copy"),
     c("comment.paste", "Paste comments", EDIT, None, Annotate, "clipboard-paste"),
     c("edit.column_select", "Column select", EDIT, None, Document, "text-select"),
     c("edit.snapshot", "Take a snapshot", EDIT, None, Copying, "camera"),
@@ -472,7 +475,8 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 pub fn command(id: &str) -> Option<&'static CommandSpec> {
-    COMMANDS.iter().find(|c| c.id == id)
+    static BY_ID: OnceLock<HashMap<&'static str, &'static CommandSpec>> = OnceLock::new();
+    BY_ID.get_or_init(|| COMMANDS.iter().map(|c| (c.id, c)).collect()).get(id).copied()
 }
 
 /// Commands that appear in `menu`, in order.

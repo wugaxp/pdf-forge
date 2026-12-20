@@ -2583,6 +2583,37 @@ fn cancelling_the_lock_question_saves_nothing() {
     let _ = std::fs::remove_file(&out);
 }
 
+/// Cancelling the lock question ends the save and whatever waited on it: a quit is called off,
+/// not left waiting on an answer that will never come.
+#[test]
+fn cancelling_the_lock_question_calls_off_a_quit() {
+    let out = std::env::temp_dir().join(format!("pdfcraft-lock-quit-{}.pdf", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let files = Arc::new(ScriptedFiles::new());
+    let mut h = harness_saving(&files, &out);
+    h.state_mut().signature = Some(SavedSig::Typed("Ada Lovelace".into()));
+    h.execute("sign.fill.signature");
+    h.run_steps(2);
+    click(&mut h, 40.0, 300.0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+    h.run_steps(3);
+    assert!(h.query_all_by_label_contains("Save changes to “form.pdf”").next().is_some(), "quitting asks to save first");
+    h.query_all_by_label("Save").last().expect("the prompt's Save button").click();
+    h.run_steps(3);
+    assert!(h.query_all_by_label_contains("Lock your signature into the page?").next().is_some(), "the save asks about locking");
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    assert!(files.file(&out).is_none(), "Cancelling the lock question saves nothing");
+    assert!(h.query_all_by_label_contains("Save changes to “form.pdf”").next().is_none(), "the quit was called off");
+    // A second quit asks again instead of waiting on the cancelled one forever.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+    h.run_steps(3);
+    assert!(h.query_all_by_label_contains("Save changes to “form.pdf”").next().is_some(), "a second quit asks");
+    h.get_by_label("Cancel").click();
+    h.run_steps(3);
+    let _ = std::fs::remove_file(&out);
+}
+
 /// Where a mode bar tab is, by its label.
 fn mode_tab(h: &Harness<'static, PdfCraftApp>, label: &str) -> egui::Rect {
     h.get_by_role_and_label(egui::accesskit::Role::Tab, label).rect()

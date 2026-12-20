@@ -40,6 +40,10 @@ pub struct Document {
     pub(crate) links: OnceLock<Vec<pdfcraft_annot::links::LinkItem>>,
     /// Signature fields, validated against the session's trust store (Signatures panel).
     pub signatures: Arc<Vec<SignatureInfo>>,
+    /// Whether the last full signature listing found a signature field, a fieldless
+    /// certification or a document timestamp. Incremental refreshes that cannot add one skip
+    /// the field walk while this is false; every full refresh sets it again.
+    pub(crate) has_signature_entries: bool,
     pub(crate) trust: Arc<TrustStore>,
     /// The words signature status layers are drawn with (the session's, see
     /// [`Session::set_signature_captions`](crate::Session::set_signature_captions)).
@@ -872,13 +876,17 @@ pub(crate) fn display_bytes(
         let _ = pdfcraft_sign::show_status_layers(&mut display, signatures, captions);
         return write_display_copy(e, bytes, &display, signatures);
     }
+    // The working bytes leave typed Password-field values out (#3926); the open document keeps
+    // them, so its pages still draw them from the graph itself.
+    let holds_passwords = pdfcraft_forms::has_password_values(&e.cos) || pdfcraft_xfa::has_password_values(&e.cos);
     // No comment or field needed an appearance, so there is no copy yet: build one only when a
-    // signature's state would change it.
-    if !pdfcraft_sign::has_status_layers(&e.cos, signatures) {
+    // signature's state or a typed Password value would change it.
+    if !holds_passwords && !pdfcraft_sign::has_status_layers(&e.cos, signatures) {
         return bytes.clone();
     }
     let mut display = e.cos.clone();
-    if !pdfcraft_sign::show_status_layers(&mut display, signatures, captions) {
+    let marked = pdfcraft_sign::show_status_layers(&mut display, signatures, captions);
+    if !marked && !holds_passwords {
         return bytes.clone();
     }
     write_display_copy(e, bytes, &display, signatures)

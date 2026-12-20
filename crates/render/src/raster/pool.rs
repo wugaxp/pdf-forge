@@ -363,6 +363,9 @@ impl RenderPool {
             // which reads the new source.
             self.shared.parser.replace_source();
         }
+        // A page that was stuck on the replaced bytes may render fine now: it is not remembered as
+        // stuck for the new document.
+        lock(&self.shared.stuck).clear();
         if let Some(inline) = &self.inline {
             *inline.borrow_mut() = PageRenderer::new(bytes, config);
         }

@@ -47,10 +47,19 @@ fn deletes_pages(edit: &Edit) -> bool {
 
 /// Whether a certification signature's DocMDP level allows `edit`: P=1 none, P=2 form filling
 /// and signing, P=3 also annotations and links.
+///
+/// The sets mirror the permission classes in `edit/run.rs::check_permission`: form filling is
+/// what that function checks against `fill_forms`, annotations and links what it checks against
+/// `annotate`, so the two lists must agree on which edit is which.
 pub(crate) fn certification_allows(edit: &Edit, level: u8) -> bool {
     fn form(edit: &Edit) -> bool {
         match edit {
-            Edit::SetFieldValue { .. } | Edit::ResetForm { .. } | Edit::ApplyScriptChanges { .. } => true,
+            Edit::SetFieldValue { .. }
+            | Edit::ResetForm { .. }
+            | Edit::SetFieldImage { .. }
+            | Edit::SetFieldImageTarget { .. }
+            | Edit::ApplyScriptChanges { .. }
+            | Edit::XfaEvent { .. } => true,
             Edit::Batch { edits, .. } => edits.iter().all(form),
             _ => false,
         }
@@ -60,6 +69,8 @@ pub(crate) fn certification_allows(edit: &Edit, level: u8) -> bool {
             Edit::AddAnnotation(_)
             | Edit::AddMeasurement(_)
             | Edit::AddCustomStamp { .. }
+            | Edit::AddModel3d { .. }
+            | Edit::PasteComments { .. }
             | Edit::DeleteAnnotation { .. }
             | Edit::SetAnnotationContents { .. }
             | Edit::ReplyToAnnotation { .. }
@@ -68,10 +79,14 @@ pub(crate) fn certification_allows(edit: &Edit, level: u8) -> bool {
             | Edit::LockAnnotation { .. }
             | Edit::MoveAnnotation { .. }
             | Edit::ReshapeAnnotation { .. }
+            | Edit::SetAnnotationPopup { .. }
             | Edit::ResizeAnnotation { .. }
             | Edit::StyleAnnotation { .. }
             | Edit::FillAnnotation { .. }
+            | Edit::PartOpacity { .. }
             | Edit::FontSizeAnnotation { .. }
+            | Edit::BorderColorAnnotation { .. }
+            | Edit::BorderShapeAnnotation { .. }
             | Edit::SetAnnotationInfo { .. }
             | Edit::ReplaceText { .. }
             | Edit::EraseInk { .. }
@@ -320,7 +335,8 @@ impl Session {
                 let datasets = &mut cx.xfa_datasets;
                 let notes = guard(|| xfa_sync_datasets(&mut next, Some(&tpl), datasets))
                     .unwrap_or_else(|m| Err(format!("writing the XFA data failed unexpectedly ({m})")))
-                    .map_err(EditError::Write)?;
+                    .map_err(EditError::Write)
+                    .inspect_err(|_| discard_edit_callbacks(&cx))?;
                 cx.xfa_out.errors.extend(notes);
             }
             /// The fields edit `e` (and the edits it batches) gives new values, and whether it
@@ -419,28 +435,30 @@ impl Session {
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope));
-        if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
-        }
-        editor.redo.clear();
         Self::adopt_keys(doc);
         let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(&edit)) } else { Self::refresh_scoped(doc, scope) })
             .unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             discard_edit_callbacks(&cx);
-            // Roll back: the edit produced something we cannot display.
-            if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _)) = ed.undo.pop()
-            {
-                ed.cos = prev;
-                ed.keys = keys;
+            // Roll back: the edit produced something we cannot display. The history, redo steps
+            // included, is untouched: nothing was committed to it.
+            if let Some(ed) = doc.editor.as_mut() {
+                ed.cos = previous;
+                ed.keys = previous_keys;
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
                 Self::show_released(doc);
             }
             return Err(e);
+        }
+        // The refresh kept the edit: commit it to the history.
+        if let Some(ed) = doc.editor.as_mut() {
+            ed.undo.push((label, previous, previous_keys, scope));
+            if ed.undo.len() > MAX_UNDO {
+                ed.undo.remove(0);
+            }
+            ed.redo.clear();
         }
         doc.dirty = true;
         if let Ok(mut runtime) = doc.js_runtime.lock() {
@@ -546,7 +564,10 @@ impl Session {
     /// file is clean; undo past a later save is not, because the restored snapshot's own base
     /// is an earlier revision.
     pub(super) fn sync_dirty(doc: &mut Document) {
-        doc.dirty = doc.editor.as_ref().is_some_and(|e| e.unsaved_file || e.cos.is_modified() || !Arc::ptr_eq(e.cos.bytes(), &e.saved));
+        doc.dirty = doc
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.unsaved_file || (e.cos.is_modified() && !e.password_restore_only()) || !Arc::ptr_eq(e.cos.bytes(), &e.saved));
     }
 
     /// Use the current state's password for viewing (protection edits change it).
@@ -596,7 +617,11 @@ impl Session {
         if matches!(scope, Scope::Comments | Scope::Form) {
             editor.appearances.clear();
         }
-        let bytes = if editor.cos.is_modified() {
+        let bytes = if editor.password_restore_only() {
+            // The only changes are the Password values kept in memory after a save: the working
+            // bytes are the saved file, as a Password value is never written into them (#3926).
+            editor.saved.clone()
+        } else if editor.cos.is_modified() {
             Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
         } else {
             editor.cos.bytes().clone()
@@ -609,9 +634,9 @@ impl Session {
             doc.info.file_size = bytes.len();
             #[cfg(test)]
             check_refresh_panic();
-            // Read again on every refresh: `check_certification` reads this list, so it is never
-            // kept as it was for a document it no longer describes.
-            let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+            // Re-list when the document has signature entries: `check_certification` reads this
+            // list. A document whose full listing found none skips the field walk.
+            let mut signatures = scoped_signatures(doc.has_signature_entries, editor, &bytes, &doc.trust, &doc.sig_cache);
             // The display copy is kept for a metadata edit, and so are its marks, unless the
             // edit changed a verdict (a certification can forbid it): the page then draws the
             // new one.
@@ -638,6 +663,7 @@ impl Session {
                 doc.info.annotations = comment_list(&editor.cos);
                 // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
                 doc.links = OnceLock::new();
+                refresh_listed_links(&mut doc.info, &editor.cos, doc.password.as_deref(), &bytes);
             }
             Scope::Form => {
                 let Some(form) = form.as_ref() else { return Ok(()) };
@@ -668,7 +694,7 @@ impl Session {
             Scope::Content => return Self::refresh_content(doc, None),
         }
         doc.info.file_size = bytes.len();
-        let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+        let mut signatures = scoped_signatures(doc.has_signature_entries, editor, &bytes, &doc.trust, &doc.sig_cache);
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
         if reuse_pool {
@@ -732,7 +758,11 @@ impl Session {
         }
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
+        let bytes = if editor.password_restore_only() {
+            // The only changes are the Password values kept in memory after a save: the working
+            // bytes are the saved file, as a Password value is never written into them (#3926).
+            editor.saved.clone()
+        } else if editor.cos.is_modified() {
             Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
         } else {
             editor.cos.bytes().clone()
@@ -747,7 +777,7 @@ impl Session {
             doc.marker_scan = OnceLock::new();
         }
         doc.info.file_size = bytes.len();
-        let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+        let mut signatures = scoped_signatures(doc.has_signature_entries, editor, &bytes, &doc.trust, &doc.sig_cache);
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
         if reuse_pool {
@@ -833,7 +863,11 @@ impl Session {
         }
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
+        let bytes = if editor.password_restore_only() {
+            // The only changes are the Password values kept in memory after a save: the working
+            // bytes are the saved file, as a Password value is never written into them (#3926).
+            editor.saved.clone()
+        } else if editor.cos.is_modified() {
             Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
         } else {
             editor.cos.bytes().clone()
@@ -875,6 +909,7 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+        doc.has_signature_entries = !signatures.is_empty();
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
         if reuse_pool {
@@ -945,6 +980,38 @@ fn carry_renumbered_layer_choices(old: &[pdfcraft_render::Layer], new: &mut [pdf
         let counterpart = old.iter().filter(|o| o.name == layer.name).nth(*nth);
         *nth += 1;
         layer.visible = counterpart.map_or(layer.initial, |o| o.visible);
+    }
+}
+
+/// Signatures after an incremental refresh. A document whose last full listing found none cannot
+/// gain a signature field, a fieldless certification or a document timestamp from metadata,
+/// comment, form-value or content edits, so it keeps the empty list without walking a large
+/// unsigned form; a full refresh lists them again, and a listed document always lists again, so
+/// `check_certification` never sees a stale list.
+fn scoped_signatures(
+    has_any: bool,
+    editor: &crate::history::Editor,
+    bytes: &[u8],
+    trust: &crate::TrustStore,
+    cache: &pdfcraft_sign::DigestCache,
+) -> Vec<crate::SignatureInfo> {
+    if has_any { editor_signatures(editor, bytes, trust, cache) } else { Vec::new() }
+}
+
+/// Bring the listed links up to date after a comment edit. The links themselves are unchanged by
+/// comment edits, so when their rectangles and order are the same only their `/Annots` positions
+/// (which comment insertion or deletion moves) need updating; when the link list, a rectangle or a
+/// target changed (a link deleted or moved, say), the links are listed again from the edited bytes.
+fn refresh_listed_links(info: &mut pdfcraft_render::DocInfo, cos: &pdfcraft_cos::Document, password: Option<&str>, bytes: &Arc<Vec<u8>>) {
+    let listed = pdfcraft_annot::links::list(cos);
+    let same = listed.len() == info.links.len()
+        && listed.iter().zip(&info.links).all(|(a, b)| a.page == b.page && (0..4).all(|k| (a.rect[k] as f32 - b.rect[k]).abs() <= 0.01));
+    if same {
+        for (a, b) in listed.iter().zip(info.links.iter_mut()) {
+            b.index = a.index;
+        }
+    } else {
+        info.links = pdfcraft_render::inspect_links(bytes.clone(), password);
     }
 }
 

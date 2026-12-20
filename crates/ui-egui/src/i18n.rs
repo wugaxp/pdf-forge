@@ -335,6 +335,11 @@ impl Lang {
                 })
                 .collect()
         });
+        // A plain key (no catalog escapes) is looked up borrowed: menus ask this every frame.
+        let plain = |s: &str| !s.bytes().any(|b| matches!(b, b'\\' | b'\n' | b'\t'));
+        if plain(context) && plain(source) {
+            return rows.contains(&(context, source));
+        }
         let escape = |s: &str| s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t");
         rows.contains(&(escape(context).as_str(), escape(source).as_str()))
     }
@@ -548,6 +553,18 @@ pub fn t(s: &str) -> &str {
     tr(current(), s)
 }
 
+/// Upstream's app name shown as the fork's brand, in whatever text a catalog returned.
+fn brand(text: &str) -> String {
+    if text.contains("PdfCraft") { text.replace("PdfCraft", "PDF Forge") } else { text.to_owned() }
+}
+
+/// Brand-aware translated UI strings by source string, for one interface language.
+type BrandTexts = std::collections::HashMap<String, Arc<str>>;
+
+/// The brand-aware translation cache: rows by interface language code.
+#[derive(Default)]
+struct BrandCache(std::collections::HashMap<&'static str, BrandTexts>);
+
 /// Translate an English UI string that names the fork's brand, **PDF Forge**, into the current
 /// language.
 ///
@@ -555,20 +572,32 @@ pub fn t(s: &str) -> &str {
 /// says "PdfCraft", and rows that name the app say "PdfCraft" in their translations too. A fork
 /// string written with the fork's name has no row of its own, so its upstream-worded key (with
 /// "PdfCraft") is looked up instead, and the translation's "PdfCraft" is shown as "PDF Forge". A
-/// string with no row (English included) comes back as written.
-pub fn t_brand(s: &str) -> String {
+/// string with no row (English included) comes back as written. Results are shared from a cache,
+/// so the same string in the same language is an `Arc` clone with no lookup or copy.
+pub fn t_brand(s: &str) -> Arc<str> {
+    // The menus, the home page and the notices ask for the same brand strings every frame; a
+    // hit is an Arc clone. Bounded so a dynamic template can't grow the cache.
+    static CACHE: OnceLock<std::sync::Mutex<BrandCache>> = OnceLock::new();
     let lang = current();
-    let brand = |text: &str| if text.contains("PdfCraft") { text.replace("PdfCraft", "PDF Forge") } else { text.to_owned() };
-    if let Some(t) = lang.i18n().get(lang.lang, "", s) {
-        return brand(t);
+    let code = lang.code();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(BrandCache::default()));
+    if let Ok(rows) = cache.lock()
+        && let Some(text) = rows.0.get(code).and_then(|texts| texts.get(s))
+    {
+        return Arc::clone(text);
     }
-    if s.contains("PDF Forge") {
-        let upstream = s.replace("PDF Forge", "PdfCraft");
-        if let Some(t) = lang.i18n().get(lang.lang, "", &upstream) {
-            return brand(t);
+    let translated = lang.i18n().get(lang.lang, "", s).map(brand).or_else(|| {
+        s.contains("PDF Forge").then(|| s.replace("PDF Forge", "PdfCraft")).and_then(|upstream| lang.i18n().get(lang.lang, "", &upstream).map(brand))
+    });
+    let text: Arc<str> = Arc::from(translated.unwrap_or_else(|| s.to_owned()));
+    if let Ok(mut rows) = cache.lock() {
+        let texts = rows.0.entry(code).or_default();
+        if texts.len() >= 1024 {
+            texts.clear();
         }
+        texts.insert(s.to_owned(), Arc::clone(&text));
     }
-    s.to_owned()
+    text
 }
 
 /// The name of a keyboard key, distinct from a command such as Delete. Missing key-name
@@ -687,12 +716,13 @@ pub fn command_label(text: &str) -> String {
         if let Some(action) = text.strip_prefix(prefix).and_then(|tail| tail.strip_prefix(' ')) {
             let action = action_label(action);
             if has(current(), "Undo {action}") && has(current(), "Redo {action}") {
-                return fmt(t(template), &[("action", &action)]);
+                return fmt(&t_brand(template), &[("action", &action)]);
             }
-            return format!("{} {action}", t(prefix));
+            return format!("{} {action}", t_brand(prefix));
         }
     }
-    t(text).to_owned()
+    // Brand-aware: "About PDF Forge" is keyed upstream as "About PdfCraft".
+    t_brand(text).to_string()
 }
 
 /// A registered command's menu label: its `@id` entry in PdfCraft's own catalog if there is one
@@ -701,7 +731,7 @@ pub fn command_label(text: &str) -> String {
 pub fn menu_label(id: &str, label: &str) -> String {
     let lang = current();
     match own_id(lang, id, label).then(|| lang.i18n().get(lang.lang, "@id", id)).flatten() {
-        Some(translated) => translated.to_owned(),
+        Some(translated) => brand(translated),
         None => command_label(label),
     }
 }

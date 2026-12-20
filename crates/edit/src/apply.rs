@@ -5,8 +5,8 @@ use super::marks::{
     shrink_matrix,
 };
 use super::place::{
-    END, Isolation, add_page_resources, add_resources, begin, check, check_on_top, contents, free_font_name, isolation, page_fonts, page_list, place,
-    place_inside_wrapper, stream_tag, undrawable, wrapper_role,
+    END, Isolation, add_page_resources, add_resources, begin, check, check_on_top, contents, free_font_name, isolation, live_page, page_fonts,
+    page_list, place, place_inside_wrapper, stream_tag, undrawable, wrapper_role,
 };
 use super::{Document, EditError, Object, added, backdrop, helvetica_width};
 
@@ -77,7 +77,6 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
     if replace {
         remove_marks(doc, pages, MarkKind::HeaderFooter)?;
     }
-    let all = page_list(doc);
     let count = all.len();
     let number_of = |k: usize| {
         u32::try_from(u64::from(hf.start_number) + k as u64).map_err(|_| EditError::Invalid("the header page numbers are too large".into()))
@@ -144,7 +143,7 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
         // A name already there is that very font (see `free_font_name`): left as it is. The
         // resource is added after the mark is placed, so a refused mark leaves the page's
         // resources as they were too.
-        let page = &page_list(doc)[i];
+        let page = &all[i];
         place(doc, page, MarkKind::HeaderFooter, content, false)?;
         if !page_fonts(doc, page).contains(resource.as_bytes()) {
             add_page_resources(doc, page, None, &[(resource.into_bytes(), base)])?;
@@ -152,7 +151,6 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
         thai.add_to(doc, page)?;
         if let Some(Some(m)) = shrinks.get(k) {
             let cm = format!("{} cm\n", m.map(matrix_number).join(" "));
-            let page = &page_list(doc)[i];
             place_inside_wrapper(doc, page, MarkKind::HeaderFooter.tag(), cm.into_bytes())?;
         }
     }
@@ -196,18 +194,17 @@ fn add_watermark_in_place(doc: &mut Document, pages: &[usize], wm: &Watermark, r
     }
     let opacity = wm.opacity.clamp(0.0, 1.0);
     let lines: Vec<&str> = text.lines().collect();
-    let thai = if wm.source.is_none() { MarkText::new(doc, &page_list(doc), pages, lines.iter().copied())? } else { MarkText::default() };
+    let thai = if wm.source.is_none() { MarkText::new(doc, &all, pages, lines.iter().copied())? } else { MarkText::default() };
     for &i in pages {
-        let page = page_list(doc)[i].clone();
+        let page = &all[i];
         let (w, h) = page.display_size(doc);
         if let Some(src) = &wm.source {
             let mut content = begin(MarkKind::Watermark, "Watermark", page.view_matrix(doc));
             content.push_str(&format!("/PCGS{} gs\n", (opacity * 100.0).round() as i64));
             content.push_str(&picture(src, (w, h), wm.scale, wm.rotation, wm.offset));
             content.push_str(END);
-            add_resources(doc, &page, Some(opacity), None)?;
-            add_picture_resource(doc, &page_list(doc)[i].clone(), src)?;
-            let page = &page_list(doc)[i];
+            add_resources(doc, page, Some(opacity), None)?;
+            add_picture_resource(doc, page, src)?;
             place(doc, page, MarkKind::Watermark, content.into_bytes(), wm.behind)?;
             continue;
         }
@@ -249,9 +246,8 @@ fn add_watermark_in_place(doc: &mut Document, pages: &[usize], wm: &Watermark, r
         }
         content.extend_from_slice(b"ET\n");
         content.extend_from_slice(END.as_bytes());
-        add_resources(doc, &page, Some(opacity), None)?;
-        thai.add_to(doc, &page_list(doc)[i])?;
-        let page = &page_list(doc)[i];
+        add_resources(doc, page, Some(opacity), None)?;
+        thai.add_to(doc, page)?;
         place(doc, page, MarkKind::Watermark, content, wm.behind)?;
     }
     Ok(())
@@ -273,9 +269,12 @@ fn add_background_in_place(doc: &mut Document, pages: &[usize], bg: &Background,
     }
     let opacity = if bg.opacity.is_finite() { bg.opacity.clamp(0.0, 1.0) } else { 1.0 };
     for &i in pages {
-        let mut page = page_list(doc)[i].clone();
-        if bg.replace_backdrop && backdrop::replace(doc, &page)? {
-            page = page_list(doc)[i].clone();
+        let Some(walk) = all.get(i) else { return Err(EditError::NoSuchPage(i)) };
+        // Fresh after `remove_marks` changed the page's contents: `backdrop::replace` reads them
+        // from the page dictionary.
+        let page = live_page(doc, walk);
+        if bg.replace_backdrop {
+            backdrop::replace(doc, &page)?;
         }
         let (w, h) = page.display_size(doc);
         let mut content = begin(MarkKind::Background, "Background", page.view_matrix(doc));
@@ -289,10 +288,9 @@ fn add_background_in_place(doc: &mut Document, pages: &[usize], bg: &Background,
         content.push_str(END);
         add_resources(doc, &page, Some(opacity), None)?;
         if let Some(src) = &bg.source {
-            add_picture_resource(doc, &page_list(doc)[i].clone(), src)?;
+            add_picture_resource(doc, &page, src)?;
         }
-        let page = &page_list(doc)[i];
-        place(doc, page, MarkKind::Background, content.into_bytes(), true)?;
+        place(doc, &page, MarkKind::Background, content.into_bytes(), true)?;
     }
     Ok(())
 }

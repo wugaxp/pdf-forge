@@ -141,15 +141,48 @@ fn query_param(key: &str) -> Option<String> {
 
 #[cfg(target_arch = "wasm32")]
 async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    use eframe::wasm_bindgen::JsCast;
+    use eframe::wasm_bindgen::{JsCast, JsValue};
     let window = web_sys::window().ok_or("no window")?;
     let resp = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url)).await.map_err(|e| format!("{e:?}"))?;
     let resp: web_sys::Response = resp.dyn_into().map_err(|_| "not a response")?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let buf = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
-    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    // A file opened from a URL (`?file=`) is held to the same limit as one a host hands over: a
+    // declared length over it is refused before any of the body is read, and a stream is cut off
+    // while it arrives instead of being copied in full first.
+    let limit = host::MAX_OPEN_BYTES;
+    if let Some(len) = resp.headers().get("Content-Length").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok())
+        && len > limit
+    {
+        return Err(format!("the file is {len} bytes, over the {} MiB open limit", limit >> 20));
+    }
+    let Some(body) = resp.body() else {
+        let buf = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        if bytes.len() as u64 > limit {
+            return Err(format!("the file is {} bytes, over the {} MiB open limit", bytes.len(), limit >> 20));
+        }
+        return Ok(bytes);
+    };
+    let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let mut out = Vec::new();
+    loop {
+        let next = wasm_bindgen_futures::JsFuture::from(web_sys::ReadableStreamDefaultReader::read(&reader)).await.map_err(|e| format!("{e:?}"))?;
+        let done =
+            js_sys::Reflect::get(&next, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).ok_or("the response stream ended out of turn")?;
+        if done {
+            break;
+        }
+        let value = js_sys::Reflect::get(&next, &JsValue::from_str("value")).map_err(|e| format!("{e:?}"))?;
+        let bytes = js_sys::Uint8Array::new(&value).to_vec();
+        if (out.len() as u64).saturating_add(bytes.len() as u64) > limit {
+            let _ = web_sys::ReadableStreamDefaultReader::cancel(&reader);
+            return Err(format!("the file is over the {} MiB open limit", limit >> 20));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
 }
 
 /// The app's canvas: the one element `index.html` and every embedding page must provide, with

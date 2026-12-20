@@ -133,6 +133,10 @@ pub(crate) struct Editor {
     pub(crate) saved: Arc<Vec<u8>>,
     /// Passwords that open [`Self::saved`].
     pub(crate) saved_keys: Keys,
+    /// The objects the in-memory Password-field restore in `mark_saved` changed, with the value
+    /// each was given then: while the overlay holds nothing else, the document is still the
+    /// saved file, and the working bytes stay the saved file's (#3926).
+    pub(crate) password_restore: Vec<(u32, pdfcraft_cos::Object)>,
     /// [`Self::saved`] was never written where the document belongs: a new document (combine,
     /// extract, create) or one restored from recovery. It stays unsaved until a save, whatever
     /// undo brings back, or closing it would lose the whole document without asking.
@@ -181,6 +185,21 @@ impl Clone for TextBlocksCache {
 }
 
 impl Editor {
+    /// The working graph differs from the saved file only by the Password-field values that
+    /// `mark_saved` restored in memory: nothing has been edited since (or an edit was undone back
+    /// to that state), so the document is still the saved file.
+    pub(crate) fn password_restore_only(&self) -> bool {
+        if !self.cos.is_modified() || self.cos.encryption_changed() || self.password_restore.is_empty() {
+            return false;
+        }
+        let objects = self.cos.modified_objects();
+        !objects.is_empty()
+            && objects.iter().all(|n| {
+                let now = self.cos.get(pdfcraft_cos::ObjRef::new(*n, self.cos.generation(*n)));
+                self.password_restore.iter().any(|(num, value)| num == n && *value == *now)
+            })
+    }
+
     /// The text blocks on `page` (0-based), from the cache when the document hasn't changed.
     pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<Vec<pdfcraft_edit::TextBlock>>, EditError> {
         if let Ok(cache) = self.text_blocks.0.lock()

@@ -106,7 +106,7 @@ pub(crate) struct PageToolCx<'a> {
     /// The comment preferences: the style and author of the markup a selection becomes.
     pub(crate) comment_prefs: &'a comments::CommentPrefs,
     /// The date as Fill & Sign's date field writes it, or why it cannot.
-    pub(crate) date_text: &'a Result<String, String>,
+    pub(crate) date_text: &'a Result<std::sync::Arc<str>, String>,
     /// The Fill & Sign choices.
     pub(crate) fill: FillPrefs<'a>,
     /// The by-line of a dynamic stamp.

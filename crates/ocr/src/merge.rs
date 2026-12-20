@@ -196,33 +196,38 @@ pub fn recognize_with_strategy(
     primary: &dyn Recognizer,
     secondary: Option<&dyn Recognizer>,
     strategy: MergeStrategy,
-    image: &OcrImage,
+    image: &mut OcrImage,
     options: &RecognizeOptions,
 ) -> Result<StrategyOutcome, OcrError> {
     // The shared shape of the ensemble strategies: the primary has read, the secondary joins
     // or fails (a failure degrades to the primary, with a note).
-    let join = |p: Vec<Line>, sec: &dyn Recognizer| match sec.recognize(image, options) {
-        // Over the comparison cap the merge is skipped: the secondary's reading was read but
-        // is not part of the result, so the outcome says so — primary only, honestly not
-        // merged, with the skip named.
-        Ok(s) if over_cap(&p, &s) => {
-            let (primary_words, secondary_words) = (p.iter().map(|l| l.words.len()).sum::<usize>(), s.iter().map(|l| l.words.len()).sum::<usize>());
-            StrategyOutcome { lines: p, secondary_ran: false, notes: vec![cap_note(sec.id(), primary_words, secondary_words)] }
+    let join = |p: Vec<Line>, sec: &dyn Recognizer, image: &mut OcrImage, options: &RecognizeOptions| -> StrategyOutcome {
+        match sec.recognize_owned(image, options) {
+            // Over the comparison cap the merge is skipped: the secondary's reading was read but
+            // is not part of the result, so the outcome says so — primary only, honestly not
+            // merged, with the skip named.
+            Ok(s) if over_cap(&p, &s) => {
+                let (primary_words, secondary_words) =
+                    (p.iter().map(|l| l.words.len()).sum::<usize>(), s.iter().map(|l| l.words.len()).sum::<usize>());
+                StrategyOutcome { lines: p, secondary_ran: false, notes: vec![cap_note(sec.id(), primary_words, secondary_words)] }
+            }
+            Ok(s) => StrategyOutcome { lines: rover_merge(p, s, sec.id()), secondary_ran: true, notes: Vec::new() },
+            Err(e) => StrategyOutcome { lines: p, secondary_ran: false, notes: vec![degraded_note(sec.id(), &e)] },
         }
-        Ok(s) => StrategyOutcome { lines: rover_merge(p, s, sec.id()), secondary_ran: true, notes: Vec::new() },
-        Err(e) => StrategyOutcome { lines: p, secondary_ran: false, notes: vec![degraded_note(sec.id(), &e)] },
     };
     match strategy {
-        MergeStrategy::PrimaryOnly => Ok(StrategyOutcome { lines: primary.recognize(image, options)?, secondary_ran: false, notes: Vec::new() }),
+        MergeStrategy::PrimaryOnly => {
+            Ok(StrategyOutcome { lines: primary.recognize_owned(image, options)?, secondary_ran: false, notes: Vec::new() })
+        }
         MergeStrategy::RoverVote => match secondary {
-            None => Ok(StrategyOutcome { lines: primary.recognize(image, options)?, secondary_ran: false, notes: Vec::new() }),
+            None => Ok(StrategyOutcome { lines: primary.recognize_owned(image, options)?, secondary_ran: false, notes: Vec::new() }),
             Some(sec) => {
-                let p = primary.recognize(image, options)?;
-                Ok(join(p, sec))
+                let p = primary.recognize_owned(image, options)?;
+                Ok(join(p, sec, image, options))
             }
         },
         MergeStrategy::ConfidenceWeighted => {
-            let p = primary.recognize(image, options)?;
+            let p = primary.recognize_owned(image, options)?;
             match mean_confidence(&p) {
                 // Confident enough — or an empty reading: the primary stands alone.
                 Some(mean) if mean >= UNKNOWN_CONFIDENCE_BAR => Ok(StrategyOutcome { lines: p, secondary_ran: false, notes: Vec::new() }),
@@ -230,7 +235,7 @@ pub fn recognize_with_strategy(
                 // runs.
                 _ => match secondary {
                     None => Ok(StrategyOutcome { lines: p, secondary_ran: false, notes: Vec::new() }),
-                    Some(sec) => Ok(join(p, sec)),
+                    Some(sec) => Ok(join(p, sec, image, options)),
                 },
             }
         }
@@ -459,7 +464,8 @@ mod tests {
         let mut secondary = Fake::empty("tesseract");
         secondary.lines =
             vec![Line { words: (0..11_000).map(|i| Word::new(format!("w{i}"), [i as f32, 0.0, i as f32 + 5.0, 10.0], "tesseract")).collect() }];
-        let outcome = recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &image(), &RecognizeOptions::default()).unwrap();
+        let outcome =
+            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default()).unwrap();
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 1, "the secondary really ran");
         assert_eq!(outcome.lines.len(), 1);
         assert_eq!(outcome.lines[0].words.len(), 11_000, "primary only");
@@ -471,7 +477,8 @@ mod tests {
         // Under the cap the same strategy merges and reports the secondary honestly.
         let primary = Fake::new("ocrs", &[("kept", [0.0, 0.0, 10.0, 10.0], 50.0)]);
         let secondary = Fake::new("tesseract", &[("wins", [0.0, 0.0, 10.0, 10.0], 95.0)]);
-        let outcome = recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &image(), &RecognizeOptions::default()).unwrap();
+        let outcome =
+            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default()).unwrap();
         assert!(outcome.secondary_ran && outcome.notes.is_empty());
         assert_eq!((outcome.lines[0].words[0].text.as_str(), outcome.lines[0].words[0].source.as_str()), ("wins", "ROVER"));
     }
@@ -481,7 +488,7 @@ mod tests {
         let primary = Fake::new("ocrs", &[("w", [0.0; 4], 90.0)]);
         let secondary = Fake::empty("tesseract");
         let outcome =
-            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::PrimaryOnly, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::PrimaryOnly, &mut image(), &RecognizeOptions::default()).unwrap();
         assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
         assert!(!outcome.secondary_ran);
@@ -495,15 +502,16 @@ mod tests {
         let strong = Fake::new("ocrs", &[("w", [0.0; 4], 95.0)]);
         let secondary = Fake::empty("tesseract");
         let outcome =
-            recognize_with_strategy(&weak, Some(&secondary), MergeStrategy::ConfidenceWeighted, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&weak, Some(&secondary), MergeStrategy::ConfidenceWeighted, &mut image(), &RecognizeOptions::default()).unwrap();
         assert!(outcome.secondary_ran, "mean 40 < 70 → the secondary joins");
         let outcome =
-            recognize_with_strategy(&strong, Some(&secondary), MergeStrategy::ConfidenceWeighted, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&strong, Some(&secondary), MergeStrategy::ConfidenceWeighted, &mut image(), &RecognizeOptions::default())
+                .unwrap();
         assert!(!outcome.secondary_ran, "mean 95 >= 70 → primary alone");
         // An empty primary counts as 100: no signal, no secondary run.
         let empty = Fake::empty("ocrs");
         let outcome =
-            recognize_with_strategy(&empty, Some(&secondary), MergeStrategy::ConfidenceWeighted, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&empty, Some(&secondary), MergeStrategy::ConfidenceWeighted, &mut image(), &RecognizeOptions::default()).unwrap();
         assert!(!outcome.secondary_ran);
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 1, "only the weak page ran the secondary");
     }
@@ -515,7 +523,8 @@ mod tests {
         let ocrs_like = Fake::unknown("ocrs", 1);
         let secondary = Fake::new("tesseract", &[("hello", [0.0, 0.0, 10.0, 10.0], 95.0)]);
         let outcome =
-            recognize_with_strategy(&ocrs_like, Some(&secondary), MergeStrategy::ConfidenceWeighted, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&ocrs_like, Some(&secondary), MergeStrategy::ConfidenceWeighted, &mut image(), &RecognizeOptions::default())
+                .unwrap();
         assert!(outcome.secondary_ran, "an unknown confidence asks the secondary");
         assert_eq!((outcome.lines[0].words[0].text.as_str(), outcome.lines[0].words[0].confidence), ("hello", Some(95.0)));
         assert_eq!(outcome.lines[0].words[0].source, "ROVER");
@@ -546,11 +555,12 @@ mod tests {
     fn rover_vote_always_runs_both_and_degrades_without_a_secondary() {
         let primary = Fake::new("ocrs", &[("w", [0.0; 4], 95.0)]);
         let secondary = Fake::empty("tesseract");
-        let outcome = recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &image(), &RecognizeOptions::default()).unwrap();
+        let outcome =
+            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default()).unwrap();
         assert!(outcome.secondary_ran);
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 1);
         // No secondary: primary only.
-        let outcome = recognize_with_strategy(&primary, None, MergeStrategy::RoverVote, &image(), &RecognizeOptions::default()).unwrap();
+        let outcome = recognize_with_strategy(&primary, None, MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default()).unwrap();
         assert!(!outcome.secondary_ran);
     }
 
@@ -562,7 +572,8 @@ mod tests {
         let mut secondary = Fake::empty("tesseract");
         secondary.fail = true;
         let primary = Fake::new("ocrs", &[("w", [0.0; 4], 95.0)]);
-        let outcome = recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &image(), &RecognizeOptions::default()).unwrap();
+        let outcome =
+            recognize_with_strategy(&primary, Some(&secondary), MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default()).unwrap();
         assert_eq!(words(&outcome.lines).len(), 1, "the primary reading stands");
         assert_eq!(outcome.lines[0].words[0].text, "w");
         assert!(!outcome.secondary_ran);
@@ -571,13 +582,13 @@ mod tests {
         // The confidence-weighted strategy degrades the same way on its weak path.
         let weak = Fake::new("ocrs", &[("w", [0.0; 4], 40.0)]);
         let outcome =
-            recognize_with_strategy(&weak, Some(&secondary), MergeStrategy::ConfidenceWeighted, &image(), &RecognizeOptions::default()).unwrap();
+            recognize_with_strategy(&weak, Some(&secondary), MergeStrategy::ConfidenceWeighted, &mut image(), &RecognizeOptions::default()).unwrap();
         assert_eq!(words(&outcome.lines).len(), 1);
         assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
         // A failing primary is still an error: there is nothing to degrade to.
         let mut failing_primary = Fake::new("ocrs", &[("w", [0.0; 4], 95.0)]);
         failing_primary.fail = true;
-        let r = recognize_with_strategy(&failing_primary, Some(&secondary), MergeStrategy::RoverVote, &image(), &RecognizeOptions::default());
+        let r = recognize_with_strategy(&failing_primary, Some(&secondary), MergeStrategy::RoverVote, &mut image(), &RecognizeOptions::default());
         assert!(r.is_err());
     }
 }

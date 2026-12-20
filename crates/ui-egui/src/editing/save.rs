@@ -48,8 +48,15 @@ pub struct PendingLock {
     /// What was to run once the document is written (close its tab, quit).
     after: SaveThen,
     /// What runs when the save does not happen after all.
-    // PLAN: a cancelled Lock signatures dialog drops this without running it (`dialogs.rs`, pdf-hub-w2): run it there
     failed: SaveThen,
+}
+
+impl PendingLock {
+    /// The question was cancelled or dismissed: the save does not happen, and what waited on it
+    /// (a close, a quit) goes on as a failed save lets it.
+    pub(crate) fn cancel(self, app: &mut PdfCraftApp, ctx: &egui::Context) {
+        (self.failed)(app, ctx);
+    }
 }
 
 /// The save under way. The framework's save flow runs one at a time, so one slot holds what the
@@ -569,9 +576,19 @@ impl PdfCraftApp {
                 // Saving over a version that changed on disk keeps this one: nothing to ask.
                 for view in self.views.iter_mut().filter(|v| v.id == id) {
                     view.disk_changed = false;
-                    view.redactions_applied = 0;
                     view.redactions_undone_after_save = 0;
                     view.saved_redactions_cut_off = false;
+                    if cfg!(target_arch = "wasm32") {
+                        // A web download hands the redacted bytes out: the document keeps its
+                        // steps and records what was delivered, so later downloads carry the
+                        // `_Redacted` name and Revert goes back to what was handed out.
+                        view.redactions_downloaded = view.redactions_applied;
+                    } else {
+                        // A desktop save wrote the redactions into the document's own file, which
+                        // now has its name: later saves write it in place.
+                        view.redactions_applied = 0;
+                        view.redactions_downloaded = 0;
+                    }
                 }
                 true
             }

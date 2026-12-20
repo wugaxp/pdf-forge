@@ -15,6 +15,11 @@ use crate::{GlyphError, GlyphOutline, ShapedCluster, ShapedScript, latin_has, li
 /// 240 distinct clusters it needs.
 pub const GLYPHS_PER_FONT: usize = 240;
 
+/// Most distinct shaped clusters one [`ShapedFonts`] set may hold: 64 single-byte fonts' worth.
+/// Document text supplies the clusters, so an arbitrary run must stay bounded, while an item
+/// past the old 16-font limit (3,841 glyphs) still draws.
+pub const MAX_SHAPED_GLYPHS: usize = 64 * GLYPHS_PER_FONT;
+
 /// The Thai block (U+0E00–U+0E7F): letters, vowels, tone marks, digits and signs.
 pub fn is_thai(c: char) -> bool {
     matches!(u32::from(c), 0x0E00..=0x0E7F)
@@ -180,18 +185,56 @@ pub fn clusters<'a>(lines: impl IntoIterator<Item = &'a [Piece]>) -> impl Iterat
 }
 
 /// What makes two clusters the same Type 3 glyph: text, glyphs, offsets and advance (bit for bit;
-/// equal clusters come from the same font units).
-type ClusterKey = (ShapedScript, String, Vec<(u32, u64, u64)>, u64);
+/// equal clusters come from the same font units). Kept apart from [`ShapedCluster`] so a lookup can
+/// hash and compare the cluster in place without building a key: drawing looks up every glyph.
+#[derive(Debug)]
+struct ClusterKey {
+    script: ShapedScript,
+    text: String,
+    glyphs: Vec<(u32, u64, u64)>,
+    advance: u64,
+}
 
-fn cluster_key(c: &ShapedCluster) -> ClusterKey {
-    (c.script, c.text.clone(), c.glyphs.iter().map(|(id, [x, y])| (*id, x.to_bits(), y.to_bits())).collect(), c.advance.to_bits())
+impl ClusterKey {
+    fn of(c: &ShapedCluster) -> ClusterKey {
+        ClusterKey {
+            script: c.script,
+            text: c.text.clone(),
+            glyphs: c.glyphs.iter().map(|(id, [x, y])| (*id, x.to_bits(), y.to_bits())).collect(),
+            advance: c.advance.to_bits(),
+        }
+    }
+
+    fn matches(&self, c: &ShapedCluster) -> bool {
+        self.script == c.script
+            && self.text == c.text
+            && self.advance == c.advance.to_bits()
+            && self.glyphs.len() == c.glyphs.len()
+            && self.glyphs.iter().zip(&c.glyphs).all(|((id, x, y), (cid, [gx, gy]))| id == cid && *x == gx.to_bits() && *y == gy.to_bits())
+    }
+}
+
+fn cluster_hash(c: &ShapedCluster) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.script.hash(&mut h);
+    c.text.hash(&mut h);
+    c.glyphs.len().hash(&mut h);
+    for (id, [x, y]) in &c.glyphs {
+        id.hash(&mut h);
+        x.to_bits().hash(&mut h);
+        y.to_bits().hash(&mut h);
+    }
+    c.advance.to_bits().hash(&mut h);
+    h.finish()
 }
 
 /// The Type 3 fonts that draw a set of shaped clusters, one glyph per distinct cluster. The
 /// default has none (for text with nothing shaped).
 #[derive(Default)]
 pub struct ShapedFonts {
-    index: HashMap<ClusterKey, usize>,
+    /// Distinct clusters by hash, each with its exact key: a lookup never allocates.
+    index: HashMap<u64, Vec<(ClusterKey, usize)>>,
     /// Each font's resource name.
     names: Vec<String>,
 }
@@ -214,12 +257,17 @@ impl ShapedFonts {
         store: &mut dyn FnMut(Object) -> Object,
     ) -> Result<Self, (GlyphError, &'a ShapedCluster)> {
         let mut keys: Vec<&ShapedCluster> = Vec::new();
-        let mut index: HashMap<ClusterKey, usize> = HashMap::new();
+        let mut index: HashMap<u64, Vec<(ClusterKey, usize)>> = HashMap::new();
         for c in clusters {
-            index.entry(cluster_key(c)).or_insert_with(|| {
-                keys.push(c);
-                keys.len() - 1
-            });
+            let bucket = index.entry(cluster_hash(c)).or_default();
+            if bucket.iter().any(|(key, _)| key.matches(c)) {
+                continue;
+            }
+            if keys.len() >= MAX_SHAPED_GLYPHS {
+                return Err((GlyphError::TooComplex, c));
+            }
+            bucket.push((ClusterKey::of(c), keys.len()));
+            keys.push(c);
         }
         let mut outlines = HashMap::new();
         for c in &keys {
@@ -250,9 +298,14 @@ impl ShapedFonts {
         Ok(ShapedFonts { index, names })
     }
 
+    /// The cluster's index in this set, by its hash bucket then its exact key.
+    fn index_of(&self, c: &ShapedCluster) -> Option<usize> {
+        self.index.get(&cluster_hash(c))?.iter().find_map(|(key, at)| key.matches(c).then_some(*at))
+    }
+
     /// The font resource name and code that show `c`, if it was one of the clusters.
     pub fn code(&self, c: &ShapedCluster) -> Option<(&str, u8)> {
-        let &k = self.index.get(&cluster_key(c))?;
+        let k = self.index_of(c)?;
         let name = self.names.get(k / GLYPHS_PER_FONT)?;
         // Codes start at 1; k % 240 + 1 is at most 240.
         Some((name.as_str(), u8::try_from(k % GLYPHS_PER_FONT + 1).ok()?))
@@ -275,7 +328,7 @@ impl ShapedFonts {
         current: &mut Option<usize>,
     ) -> f64 {
         for c in clusters {
-            let Some(&k) = self.index.get(&cluster_key(c)) else { continue };
+            let Some(k) = self.index_of(c) else { continue };
             let Some(name) = self.names.get(k / GLYPHS_PER_FONT) else { continue };
             let code = u8::try_from(k % GLYPHS_PER_FONT + 1).unwrap_or(1);
             if *current != Some(k / GLYPHS_PER_FONT) {
@@ -574,6 +627,24 @@ mod tests {
         assert!(matches!(font.get(b"ToUnicode"), Some(Object::Ref(_))));
         let procs = font.get(b"CharProcs").and_then(Object::as_dict).unwrap();
         assert!(procs.iter().count() == 2 && procs.iter().all(|(_, v)| matches!(v, Object::Ref(_))));
+    }
+
+    #[test]
+    fn distinct_clusters_are_capped_and_a_search_for_more_names_the_extra() {
+        let many: Vec<ShapedCluster> = (0..=MAX_SHAPED_GLYPHS).map(|i| cluster(&format!("c{i}"), 1)).collect();
+        let mut fonts = Dict::new();
+        let made = ShapedFonts::new(&many[..MAX_SHAPED_GLYPHS], |_, _| Ok(boxed(0.5)), &Dict::new(), &mut fonts, "PCTh", &mut |o| o).unwrap();
+        assert_eq!(made.names.len(), MAX_SHAPED_GLYPHS.div_ceil(GLYPHS_PER_FONT));
+        let last = u8::try_from((MAX_SHAPED_GLYPHS - 1) % GLYPHS_PER_FONT + 1).unwrap();
+        assert_eq!(made.code(&many[MAX_SHAPED_GLYPHS - 1]).map(|(_, code)| code), Some(last));
+        let mut fonts = Dict::new();
+        let mut stored = 0;
+        let refused = ShapedFonts::new(&many, |_, _| Ok(boxed(0.5)), &Dict::new(), &mut fonts, "PCTh", &mut |o| {
+            stored += 1;
+            o
+        });
+        assert!(matches!(refused, Err((GlyphError::TooComplex, c)) if c.text == format!("c{MAX_SHAPED_GLYPHS}")));
+        assert_eq!((stored, fonts.iter().count()), (0, 0), "a refused set stores nothing");
     }
 
     #[test]

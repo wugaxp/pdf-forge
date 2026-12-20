@@ -12,6 +12,7 @@ const RECT: [f64; 4] = [20.0, 110.0, 140.0, 180.0];
 fn listing(name: &str, page: usize, rect: [f64; 4]) -> SignatureInfo {
     SignatureInfo {
         field: name.into(),
+        fieldless: false,
         signed: false,
         page: Some(page),
         rect: Some(rect),

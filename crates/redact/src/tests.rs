@@ -62,8 +62,8 @@ fn reopen(doc: &Document) -> Document {
 }
 
 /// A word drawn as outlines names itself in /ActualText. A mark over part of it removes the
-/// outlines (a shading painting them is clipped instead), and the name, which would still read the
-/// whole word, goes with them. A word the mark misses keeps its own.
+/// outlines (a shading painting them is removed in full instead), and the name, which would still
+/// read the whole word, goes with them. A word the mark misses keeps its own.
 #[test]
 fn redacted_paint_loses_the_actual_text_that_names_it() {
     let mut doc = one_page(
@@ -81,10 +81,12 @@ fn redacted_paint_loses_the_actual_text_that_names_it() {
         "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 300 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
     let mut doc = one_page(b"/Span <</ActualText (SHADED)>> BDC /Sh0 sh EMC", "/Shading << /Sh0 7 0 R >>", vec![shading.as_bytes().to_vec()]);
     mark(&mut doc, 0, &[[90.0, 95.0, 130.0, 125.0]], "");
-    apply(&mut doc, None).unwrap();
+    assert!(under(&mut doc, 0, &[[90.0, 95.0, 130.0, 125.0]]) > 0, "the verifier counts a shading whose clip reaches the mark");
+    let r = apply(&mut doc, None).unwrap();
+    assert_eq!(r.shadings_removed, 1, "the shading is removed, not clipped: its data and what it drew under the mark leave the file");
     let c = content(&doc, 0);
-    // Drawn after a clip that cuts the region out.
-    assert!(!c.contains("SHADED") && c.find("W*").zip(c.find(" sh")).is_some_and(|(w, s)| w < s), "{c}");
+    // Removed in full, and the name that read the whole word with it.
+    assert!(!c.contains("SHADED") && !c.contains(" sh"), "{c}");
 
     // A path that clips as it paints.
     let mut doc = one_page(b"q /Span <</ActualText (CLIPS)>> BDC 100 100 m 160 100 l 160 120 l 100 120 l h W f EMC Q", "", vec![]);

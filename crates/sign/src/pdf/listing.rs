@@ -112,7 +112,10 @@ type RangeKey = (usize, usize, usize, DigestAlg, [u8; 32]);
 pub(crate) fn fingerprint(covered: &[u8]) -> [u8; 32] {
     let mut parts: Vec<&[u8]> = (0..64)
         .map(|i| {
-            let at = covered.len().saturating_sub(1024) * i / 63;
+            // `span * i / 63` without overflowing 32-bit `usize` on large files: the quotient
+            // and remainder of `span / 63` split the product.
+            let span = covered.len().saturating_sub(1024);
+            let at = (span / 63) * i + (span % 63) * i / 63;
             &covered[at..(at + 1024).min(covered.len())]
         })
         .collect();
@@ -234,8 +237,10 @@ pub(crate) struct Field {
 impl Field {
     /// The field's ReadOnly flag (`/Ff` bit 1, inheritable from its ancestors).
     pub(super) fn read_only(&self, doc: &Document) -> bool {
+        // One more step than the field walk's depth limit: the root of a chain the walk reads
+        // (depth MAX_FIELD_DEPTH) is checked too.
         let mut d = self.dict.clone();
-        for _ in 0..64 {
+        for _ in 0..=MAX_FIELD_DEPTH {
             if let Some(ff) = d.get(b"Ff").map(|f| doc.resolve(f)).and_then(|f| f.as_int()) {
                 return ff & 1 != 0;
             }
@@ -488,6 +493,7 @@ pub(super) fn nums(doc: &Document, d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
 fn fieldless_info(field: &str, doc_timestamp: bool) -> SignatureInfo {
     SignatureInfo {
         field: field.to_string(),
+        fieldless: true,
         signed: true,
         page: None,
         rect: None,
@@ -526,7 +532,9 @@ pub fn list(doc: &Document, bytes: &[u8], trust: &TrustStore) -> Vec<SignatureIn
 /// [`list`], reusing digests and standalone-timestamp discovery from `cache`. Field/widget
 /// structure and validation against `bytes` and `trust` are read again on every call.
 pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &DigestCache) -> Vec<SignatureInfo> {
-    let pages = annot_pages(doc);
+    // Mapped only when a field has a widget reference to place: a document with no form fields
+    // never walks its pages here.
+    let mut pages: Option<HashMap<ObjRef, usize>> = None;
     let mut out: Vec<SignatureInfo> = Vec::new();
     let mut field_values: HashSet<ObjRef> = HashSet::new();
     let mut value_dicts: Vec<Dict> = Vec::new();
@@ -540,7 +548,10 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
             field_values.insert(v_ref);
         }
         let widget = f.widgets.first();
-        let page = widget.and_then(|(r, w)| r.and_then(|r| pages.get(&r).copied()).or_else(|| w.reference(b"P").and_then(|p| page_index(doc, p))));
+        let page = widget.and_then(|(r, w)| {
+            r.and_then(|r| pages.get_or_insert_with(|| annot_pages(doc)).get(&r).copied())
+                .or_else(|| w.reference(b"P").and_then(|p| page_index(doc, p)))
+        });
         let rect = widget
             .and_then(|(_, w)| nums(doc, w, b"Rect"))
             .filter(|r| r.len() == 4)
@@ -559,6 +570,7 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
         }
         let mut info = SignatureInfo {
             field: f.name.clone(),
+            fieldless: false,
             signed: v.is_some(),
             page,
             rect,
@@ -634,6 +646,7 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
 fn unread_fields() -> SignatureInfo {
     SignatureInfo {
         field: "UnreadFields".to_string(),
+        fieldless: true,
         signed: true,
         page: None,
         rect: None,

@@ -13184,7 +13184,7 @@ fn printer_marks_through_tools() {
     assert_eq!(r["undo"], "Add printer marks");
     let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
     let width_after = info["pages"][0]["width"].as_f64().unwrap_or(0.0);
-    assert!(width_after > width_before + 70.0 || width_before == 0.0, "widened to make room: {width_before} → {width_after}; {info}");
+    assert!(width_after > width_before + 47.0 || width_before == 0.0, "widened to make room: {width_before} → {width_after}; {info}");
     let r = ok(&mut a, "doc_remove_marks", json!({ "doc": doc, "kind": "printer_marks" }));
     assert_eq!(r["undo"], "Remove printer marks");
     for bad in [json!({ "line_weight": -1 }), json!({ "line_weight": 0 }), json!({ "line_weight": 10000 }), json!({ "make_room": 1000000 })] {

@@ -78,6 +78,10 @@ pub(crate) fn finish_lock(ctx: &egui::Context, app: &mut PdfCraftApp, answer: Pr
     match answer.choice {
         PromptChoice::Proceed => app.answer_lock_signatures(ctx, true, answer.skip),
         PromptChoice::Alternate => app.answer_lock_signatures(ctx, false, answer.skip),
-        _ => app.pending_lock = None,
+        _ => {
+            if let Some(pending) = app.pending_lock.take() {
+                pending.cancel(app, ctx);
+            }
+        }
     }
 }

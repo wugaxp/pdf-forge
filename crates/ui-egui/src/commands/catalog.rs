@@ -143,15 +143,25 @@ pub(crate) fn command_input(app: &mut PdfCraftApp, ctx: &egui::Context) -> Comma
     if let Some(catalog) = shared_catalog(super::mac_shortcuts(ctx)) {
         input = input.catalog(catalog);
     }
-    let mut commands: Vec<CommandRef> = engine::COMMANDS.iter().map(|s| CommandRef::new(s.id)).collect();
-    commands.extend(EXTRA.iter().map(|(id, ..)| CommandRef::new(*id)));
-    commands.extend((0..app.recent.len()).map(|index| CommandRef::with_params("file.open_recent", serde_json::json!({ "index": index }))));
-    commands.extend((0..app.views.len()).map(|index| CommandRef::with_params(DOCUMENT, serde_json::json!({ "index": index }))));
-    commands.extend(PANELS.iter().map(|(_, name, _)| CommandRef::with_params(PANEL, serde_json::json!({ "panel": name }))));
     let mut states = CommandStates::new();
-    for command in commands {
+    let mut add = |command: CommandRef| {
         let state = state_of(app, ctx, &command, gated);
         states.set(command, state);
+    };
+    for spec in engine::COMMANDS {
+        add(CommandRef::new(spec.id));
+    }
+    for (id, ..) in EXTRA {
+        add(CommandRef::new(*id));
+    }
+    for index in 0..app.recent.len() {
+        add(CommandRef::with_params("file.open_recent", serde_json::json!({ "index": index })));
+    }
+    for index in 0..app.views.len() {
+        add(CommandRef::with_params(DOCUMENT, serde_json::json!({ "index": index })));
+    }
+    for (_, name, _) in PANELS {
+        add(CommandRef::with_params(PANEL, serde_json::json!({ "panel": name })));
     }
     if *app.command_states != states {
         *app.command_states = states;

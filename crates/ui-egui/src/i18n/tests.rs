@@ -356,6 +356,18 @@ fn history_labels_keep_captured_names() {
     set_current(Lang::EN);
 }
 
+/// Labels that name the fork's brand translate through the upstream-worded row, command and
+/// menu labels included: "About PDF Forge" is keyed upstream as "About PdfCraft".
+#[test]
+fn brand_command_labels_use_the_upstream_worded_row() {
+    let fx = fixture_lang("x-brand", "\tAbout PdfCraft\tÜber PdfCraft\n\tPDF Forge on GitHub\tPDF Forge auf GitHub\n");
+    set_current(fx);
+    assert_eq!(command_label("About PDF Forge"), "Über PDF Forge");
+    assert_eq!(menu_label("file.about", "About PDF Forge"), "Über PDF Forge");
+    assert_eq!(command_label("PDF Forge on GitHub"), "PDF Forge auf GitHub");
+    set_current(Lang::EN);
+}
+
 /// An `@id` row that drops the English label's trailing `…` or changes its `{placeholders}` is not
 /// used, by the menus or by `tr_id`: the label's translation shows instead. craft-i18n checks
 /// neither for `@id` rows, whose source is the command id.

@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::colour::{Space, rgb, space_of};
 use crate::page_streams::PageStreams;
+use crate::place::live_page;
 use crate::{EditError, check, page_list};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +134,12 @@ struct State {
 /// Rewrite one content stream's colour operators, starting from `state` and leaving in it the
 /// state at the stream's end. `cs_res` is its `/ColorSpace` resource dictionary. Returns the
 /// new bytes when anything changed, and how many operators.
-fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settings: &ConvertColours) -> (Option<Vec<u8>>, usize) {
-    let mut ops: Vec<Op> = parse(data).ops;
+fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settings: &ConvertColours) -> Result<(Option<Vec<u8>>, usize), EditError> {
+    let parsed = parse(data);
+    if parsed.skipped != 0 || parsed.ambiguous_images != 0 {
+        return Err(EditError::Invalid("the page has content this build could not read exactly; no colours were converted".into()));
+    }
+    let mut ops: Vec<Op> = parsed.ops;
     let mut count = 0usize;
     let mut out: Vec<Op> = Vec::with_capacity(ops.len());
     let State { fill, stroke, stack } = state;
@@ -233,7 +238,7 @@ fn rewrite(data: &[u8], state: &mut State, doc: &Document, cs_res: &Dict, settin
             _ => out.push(op),
         }
     }
-    ((count > 0).then(|| serialize_ops(&out)), count)
+    Ok(((count > 0).then(|| serialize_ops(&out)), count))
 }
 
 /// Whether `space`'s colours are `target`'s (an indexed space's are its base's).
@@ -342,8 +347,10 @@ fn convert_xobjects(
     run: &mut Run,
     result: &mut Converted,
     may_copy: bool,
-) -> Option<Dict> {
-    let xo = resources.and_then(|r| r.get(b"XObject")).map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned())?;
+) -> Result<Option<Dict>, EditError> {
+    let Some(xo) = resources.and_then(|r| r.get(b"XObject")).map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) else {
+        return Ok(None);
+    };
     let mut repointed = xo.clone();
     let mut changed = false;
     for (name, o) in xo.iter() {
@@ -366,10 +373,10 @@ fn convert_xobjects(
                 let res = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned());
                 let cs = cs_resources(doc, res.as_ref());
                 let (new, n) = match s.decoded() {
-                    Ok(data) => rewrite(&data, &mut State::default(), doc, &cs, settings),
+                    Ok(data) => rewrite(&data, &mut State::default(), doc, &cs, settings)?,
                     Err(_) => (None, 0),
                 };
-                let inner = convert_xobjects(doc, res.as_ref(), settings, recolour, run, result, true);
+                let inner = convert_xobjects(doc, res.as_ref(), settings, recolour, run, result, true)?;
                 if new.is_none() && inner.is_none() {
                     None
                 } else {
@@ -409,7 +416,7 @@ fn convert_xobjects(
             changed = true;
         }
     }
-    changed.then_some(repointed)
+    Ok(changed.then_some(repointed))
 }
 
 /// Convert the colours on `pages` (0-based). An object that pages not in `pages` also draw is
@@ -425,7 +432,8 @@ pub fn convert_colours(
     let mut result = Converted::default();
     let mut run = Run { done: HashMap::new(), shared: drawn_elsewhere(doc, pages) };
     for &i in pages {
-        let Some(page) = page_list(doc).get(i).cloned() else { continue };
+        let Some(walk) = all.get(i) else { continue };
+        let page = live_page(doc, walk);
         let resources = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned());
         let cs = cs_resources(doc, resources.as_ref());
         let before = (result.colours, result.images);
@@ -435,13 +443,13 @@ pub fn convert_colours(
             let mut state = State::default();
             let mut new: Vec<Option<Vec<u8>>> = Vec::with_capacity(streams.data.len());
             for data in &streams.data {
-                let (bytes, n) = rewrite(data, &mut state, doc, &cs, settings);
+                let (bytes, n) = rewrite(data, &mut state, doc, &cs, settings)?;
                 result.colours += n;
                 new.push(bytes);
             }
             streams.write(doc, page.obj, new)?;
         }
-        if let Some(xo) = convert_xobjects(doc, resources.as_ref(), settings, recolour, &mut run, &mut result, true) {
+        if let Some(xo) = convert_xobjects(doc, resources.as_ref(), settings, recolour, &mut run, &mut result, true)? {
             // This page's own resources point at the copies; a resource dictionary other pages
             // share is not changed.
             let mut res = resources.clone().unwrap_or_default();
@@ -481,7 +489,7 @@ pub fn convert_colours(
                 fake.set(b"XObject".to_vec(), Object::Dict(xo));
                 // An appearance stream other pages draw is left alone (there is no resource
                 // dictionary here to point at a copy).
-                convert_xobjects(doc, Some(&fake), settings, recolour, &mut run, &mut result, false);
+                convert_xobjects(doc, Some(&fake), settings, recolour, &mut run, &mut result, false)?;
             }
         }
         if (result.colours, result.images) != before {

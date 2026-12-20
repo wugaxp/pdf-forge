@@ -123,6 +123,9 @@ pub(super) fn retained(a: &Annotation) -> usize {
         .fold(0, usize::saturating_add)
 }
 
+/// Page annotations in listing order, and the first `(page, index)` listing each object.
+type AnnotEntries<'a> = (Vec<(usize, usize, &'a Object)>, HashMap<ObjectId, (usize, usize)>);
+
 impl<'a> Inspector<'a> {
     /// Whether an annotation is a Fill & Sign mark. Keep in step with
     /// `pdfcraft_annot::is_fill_sign`, which the engine's comment list uses.
@@ -145,21 +148,17 @@ impl<'a> Inspector<'a> {
 
     // ── annotations ─────────────────────────────────────────────────────────────────────────
 
-    /// `text_budget` is what is left of [`MAX_LINK_ATTACHMENT_TEXT_BYTES`].
-    pub(super) fn annotations(&self, info: &mut DocInfo, text_budget: &mut usize) {
-        // Indirect `/QuadPoints` arrays whose quadrilaterals did not fit what was left of the budget:
-        // the budget only shrinks, so they are not read again (review on #4474).
-        let mut unfit_quads: HashSet<ObjectId> = HashSet::new();
-        let mut pages: Vec<(ObjectId, usize)> = self.page_index.iter().map(|(&id, &page)| (id, page)).collect();
-        pages.sort_unstable_by_key(|&(_, page)| page);
-        // An annotation, or a whole `/Annots` array, that several entries or pages list is on the
-        // first of them (§12.5.2 allows one page per annotation). Both are told apart by the object
-        // a reference resolves to, since an indirect object may itself hold a reference. Where each
-        // annotation is listed is collected before any is read, so a reply's `/IRT` finds its
-        // parent by reference even when the parent comes later.
+    /// Each page's `/Annots` entries in page order, as `(page, index, object)`, with a whole
+    /// `/Annots` array that several pages list read once; and the first `(page, index)` listing
+    /// each annotation object (an annotation or array several entries list is on the first of
+    /// them, §12.5.2 allowing one page per annotation). Both are told apart by the object a
+    /// reference resolves to, since an indirect object may itself hold a reference.
+    fn annotation_entries(&self) -> AnnotEntries<'a> {
         let mut seen_arrays = HashSet::new();
         let mut slots: HashMap<ObjectId, (usize, usize)> = HashMap::new();
         let mut entries = Vec::new();
+        let mut pages: Vec<(ObjectId, usize)> = self.page_index.iter().map(|(&id, &page)| (id, page)).collect();
+        pages.sort_unstable_by_key(|&(_, page)| page);
         for (id, page) in pages {
             let Ok(page_dict) = self.doc.get_dictionary(id) else { continue };
             if let Ok(annots) = page_dict.get(b"Annots")
@@ -177,6 +176,45 @@ impl<'a> Inspector<'a> {
                 entries.push((page, index, a));
             }
         }
+        (entries, slots)
+    }
+
+    /// An annotation's `/Type`, when present, is `/Annot` (ISO 32000-2 §12.5.2, Table 166): a
+    /// font or other dictionary a page lists among its annotations isn't one, and neither is one
+    /// whose `/Type` isn't a name at all. A null or dangling `/Type` counts as absent (§7.3.9: a
+    /// null value is the same as leaving the entry out).
+    fn is_annotation(&self, d: &Dictionary) -> bool {
+        let Ok(t) = d.get(b"Type").map(|t| self.resolve(t)) else { return true };
+        matches!(t, Object::Null | Object::Reference(_)) || t.as_name().ok() == Some(b"Annot".as_slice())
+    }
+
+    /// The document's link annotations, as [`DocInfo::links`] lists them, without reading the
+    /// rest of the document. Used to refresh the listed links after a comment edit moved their
+    /// `/Annots` positions.
+    pub(super) fn links(&self) -> Vec<Link> {
+        let mut info = DocInfo { uri_base: self.uri_base(), ..Default::default() };
+        let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
+        let mut unfit_quads = HashSet::new();
+        let mut scripts = LinkScripts::default();
+        let (entries, _) = self.annotation_entries();
+        for (page, index, a) in entries {
+            let Some(d) = self.dict(a) else { continue };
+            if !self.is_annotation(d) || self.name(d, b"Subtype").as_deref() != Some("Link") {
+                continue;
+            }
+            self.collect_link(&mut info, (page, index), d, &mut text_budget, &mut unfit_quads, &mut scripts);
+        }
+        info.links
+    }
+
+    /// `text_budget` is what is left of [`MAX_LINK_ATTACHMENT_TEXT_BYTES`].
+    pub(super) fn annotations(&self, info: &mut DocInfo, text_budget: &mut usize) {
+        // Indirect `/QuadPoints` arrays whose quadrilaterals did not fit what was left of the budget:
+        // the budget only shrinks, so they are not read again (review on #4474).
+        let mut unfit_quads: HashSet<ObjectId> = HashSet::new();
+        // The listing positions of the annotations are collected before any is read, so a reply's
+        // `/IRT` finds its parent by reference even when the parent comes later.
+        let (entries, slots) = self.annotation_entries();
         let mut kept = 0usize;
         // Once the comment budget is spent, comments are no longer built, but links and attachments
         // are still listed.
@@ -185,14 +223,7 @@ impl<'a> Inspector<'a> {
         let mut scripts = LinkScripts::default();
         for (page, index, a) in entries {
             let Some(d) = self.dict(a) else { continue };
-            // An annotation's `/Type`, when present, is `/Annot` (ISO 32000-2 §12.5.2, Table 166):
-            // a font or other dictionary a page lists among its annotations isn't one, and neither is
-            // one whose `/Type` isn't a name at all. A null or dangling `/Type` counts as absent
-            // (§7.3.9: a null value is the same as leaving the entry out).
-            if let Ok(t) = d.get(b"Type").map(|t| self.resolve(t))
-                && !matches!(t, Object::Null | Object::Reference(_))
-                && t.as_name().ok() != Some(b"Annot".as_slice())
-            {
+            if !self.is_annotation(d) {
                 continue;
             }
             let Some(subtype) = self.name(d, b"Subtype") else { continue };

@@ -209,7 +209,11 @@ impl FieldAppearanceCache {
 
     fn insert(&mut self, w: ObjRef, inputs: Vec<std::sync::Arc<Object>>, stream: &pdfcraft_cos::Stream) {
         self.builds += 1;
-        if self.bytes.saturating_add(stream.raw.len()) > Self::MAX_BYTES {
+        // Replacing an entry for the same widget frees what it held first, so the budget check
+        // counts the replacement's net growth, not the old and new together.
+        let old = self.entries.get(&w).map(|(_, s)| s.raw.len());
+        let next = self.bytes.saturating_sub(old.unwrap_or(0)).saturating_add(stream.raw.len());
+        if next > Self::MAX_BYTES {
             self.clear();
         }
         self.bytes = self.bytes.saturating_add(stream.raw.len());

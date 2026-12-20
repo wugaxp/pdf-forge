@@ -652,6 +652,8 @@ fn thick_stroke_over_text_is_a_cover() {
     for not_a_cover in [&b"0 G 1 w 70 705 m 400 705 l S\n"[..], b"0 G 20 w 70 695 330 20 re S\n"] {
         assert!(audit(not_a_cover).is_empty(), "{:?}", String::from_utf8_lossy(not_a_cover));
     }
+    // A clip (`W`) on the same path leaves the stroke's extent unknown: it is not counted.
+    assert!(audit(b"q 0 G 20 w 72 690 10 30 re W 70 705 m 400 705 l S Q\n").is_empty(), "a clipped stroke is not read as a cover");
     // A white marker whites the text out, like a white rectangle.
     let findings = audit(b"1 G 20 w 70 705 m 400 705 l S\n");
     assert_eq!(findings.len(), 1, "{findings:?}");

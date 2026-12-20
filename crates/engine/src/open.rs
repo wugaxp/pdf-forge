@@ -320,6 +320,7 @@ impl Session {
                         cos,
                         saved,
                         saved_keys: keys.clone(),
+                        password_restore: Vec::new(),
                         unsaved_file: false,
                         undo: Vec::new(),
                         redo: Vec::new(),
@@ -375,6 +376,7 @@ impl Session {
             };
             e.cos.note_repair(line);
         }
+        let has_signature_entries = !signatures.is_empty();
         Document {
             id: DocId(0),
             name,
@@ -391,6 +393,7 @@ impl Session {
             marker_scan: OnceLock::new(),
             links: OnceLock::new(),
             signatures: Arc::new(signatures),
+            has_signature_entries,
             trust: context.trust.clone(),
             captions: context.captions.clone(),
             sig_cache,

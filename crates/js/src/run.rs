@@ -1,5 +1,5 @@
 use super::globals::{event_object, install};
-use super::host::{Host, Shared, host, text};
+use super::host::{Host, Shared, host, text_with_budget};
 use super::model::{DocInfo, Event, FieldState, Limits, Outcome};
 use super::{
     Arc, BTreeSet, Context, HostHooks, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Realm, RefCell, Source, js_string,
@@ -44,17 +44,19 @@ const SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A timed-out worker cannot be killed. Cap how many script workers may be running at once, so a
 /// document that runs several runaway scripts cannot keep spawning 128 MiB stacks: every worker
 /// holds one slot from before it is spawned until it is done, an abandoned one longest of all.
-#[cfg(all(not(target_arch = "wasm32"), not(test)))]
-pub(crate) const MAX_SCRIPT_WORKERS: usize = 4;
-#[cfg(all(not(target_arch = "wasm32"), test))]
+// Dependents' test binaries compile this crate without `cfg(test)`, so tests are recognised by
+// the test profile's debug assertions: parallel tests in one process must not starve each other.
+#[cfg(all(not(target_arch = "wasm32"), any(test, debug_assertions)))]
 pub(crate) const MAX_SCRIPT_WORKERS: usize = 64;
+#[cfg(all(not(target_arch = "wasm32"), not(any(test, debug_assertions))))]
+pub(crate) const MAX_SCRIPT_WORKERS: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 static SCRIPT_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The slot one script worker holds in [`SCRIPT_WORKERS`], given back however the worker ends —
 /// a panic in the engine included.
 #[cfg(not(target_arch = "wasm32"))]
-struct ScriptSlot;
+pub(crate) struct ScriptSlot;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for ScriptSlot {
@@ -69,6 +71,14 @@ impl Drop for ScriptSlot {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_script_slot(taken: &std::sync::atomic::AtomicUsize, cap: usize) -> bool {
     taken.try_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |n| (n < cap).then_some(n + 1)).is_ok()
+}
+
+/// Reserve one of the script worker slots for a worker about to be spawned, held until the guard
+/// is dropped (move it into the worker thread so an abandoned one keeps its slot). `None` when
+/// every slot is held.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn script_slot() -> Option<ScriptSlot> {
+    take_script_slot(&SCRIPT_WORKERS, MAX_SCRIPT_WORKERS).then_some(ScriptSlot)
 }
 
 /// Persistent document-worker stack, bounded separately from transient legacy runners.
@@ -134,9 +144,9 @@ pub fn run_shared_calculations(
         // the caller gets an error at once instead of a frozen UI. Its slot is taken here in one
         // atomic step and held until the worker is done, so an abandoned one keeps its 128 MiB
         // stack counted.
-        if !take_script_slot(&SCRIPT_WORKERS, MAX_SCRIPT_WORKERS) {
+        let Some(slot) = script_slot() else {
             return failed("too many scripts are still running; close the document and try again".into());
-        }
+        };
         // The script's thread writes dates as this one asked (`with_english_printd`).
         let english = crate::format::printd_english();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -146,7 +156,7 @@ pub fn run_shared_calculations(
         let owned_doc_scripts = doc_scripts.to_vec();
         let owned_calculations = calculations.to_vec();
         let spawned = std::thread::Builder::new().name("pdfcraft-js".into()).stack_size(SCRIPT_STACK).spawn(move || {
-            let slot = ScriptSlot;
+            let slot = slot;
             let outcome = crate::format::with_english_printd(english, || {
                 run_shared_here(&owned_script, &owned_event, &owned_doc, fields, &owned_doc_scripts, &owned_calculations, limits)
             });
@@ -156,8 +166,7 @@ pub fn run_shared_calculations(
             let _ = tx.send(outcome);
         });
         if let Err(e) = spawned {
-            // No worker ran; the reservation it would have held goes back at once.
-            SCRIPT_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            // No worker ran; the slot was dropped with the failed closure.
             return failed(format!("the script engine could not start: {e}"));
         }
         match rx.recv_timeout(SCRIPT_TIMEOUT) {
@@ -374,15 +383,15 @@ pub(crate) fn run_in_context(
             None => ctx.eval(Source::from_bytes(script))?,
         };
         if !r.is_undefined() {
-            out.result = Some(text(&r, ctx)?);
+            out.result = Some(text_with_budget(&r, ctx, crate::xfa::MAX_PAYLOAD, "script result exceeds the text limit")?);
         }
         let rc = ev.get(js_string!("rc"), ctx)?;
         out.rc = rc.to_boolean();
         let v = ev.get(js_string!("value"), ctx)?;
-        out.value = text(&v, ctx)?;
+        out.value = text_with_budget(&v, ctx, crate::xfa::MAX_PAYLOAD, "event value exceeds the text limit")?;
         out.value_set = value_store.get(js_string!("set"), ctx)?.to_boolean();
         let c = ev.get(js_string!("change"), ctx)?;
-        out.change = text(&c, ctx)?;
+        out.change = text_with_budget(&c, ctx, crate::xfa::MAX_PAYLOAD, "event change exceeds the text limit")?;
         Ok(())
     })();
     if let Err(e) = result {

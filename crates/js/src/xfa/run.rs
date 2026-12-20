@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::globals::install;
 use super::host::{Shared, XHost};
-use super::model::{XfaDoc, XfaEvent, XfaNode, XfaOutcome, clip_result};
-use super::{Attribute, Context, JsResult, Limits, RefCell, Source, js_string, refuse, s, text};
+use super::model::{MAX_VALUE, XfaDoc, XfaEvent, XfaNode, XfaOutcome, clip_result};
+use super::{Attribute, Context, JsResult, Limits, RefCell, Source, js_string, refuse, s};
 
 /// Run `script` for `event` on the form `root` (the root subform), from node `event.target`.
 pub fn run_xfa(script: &str, event: &XfaEvent, doc: &XfaDoc, root: &XfaNode, limits: Limits) -> XfaOutcome {
@@ -13,11 +13,14 @@ pub fn run_xfa(script: &str, event: &XfaEvent, doc: &XfaDoc, root: &XfaNode, lim
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let Some(slot) = crate::run::script_slot() else {
+            return failed("too many scripts are still running; close the document and try again".into());
+        };
         std::thread::scope(|scope| {
-            let spawned = std::thread::Builder::new()
-                .name("pdfcraft-xfa-js".into())
-                .stack_size(crate::SCRIPT_STACK)
-                .spawn_scoped(scope, || run_here(script, event, doc, Arc::new(root.clone()), false, limits, &|| {}));
+            let spawned = std::thread::Builder::new().name("pdfcraft-xfa-js".into()).stack_size(crate::SCRIPT_STACK).spawn_scoped(scope, move || {
+                let _slot = slot;
+                run_here(script, event, doc, Arc::new(root.clone()), false, limits, &|| {})
+            });
             match spawned {
                 Ok(thread) => thread.join().unwrap_or_else(|_| failed("the script stopped with an internal error".into())),
                 Err(e) => failed(format!("the script engine could not start: {e}")),
@@ -72,8 +75,12 @@ pub(crate) fn run_within_limits(
         }
         let failed = |why: String| XfaOutcome { error: Some(why), ..Default::default() };
         let abandoned = |why: String| XfaOutcome { error: Some(why), abandoned: true, ..Default::default() };
+        let Some(slot) = crate::run::script_slot() else {
+            return failed("too many scripts are still running; close the document and try again".into());
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name(name.into()).stack_size(crate::SCRIPT_STACK).spawn(move || {
+            let _slot = slot;
             // The receiver is gone when the caller stopped waiting: nothing to report then.
             let started = tx.clone();
             let outcome = script(&move || {
@@ -157,7 +164,7 @@ pub(crate) fn run_here(
         let r = ctx.eval(Source::from_bytes(b"(function () { return eval(__xfa_src); }).call(__xfa_this)"))?;
         if !r.is_undefined() {
             // Best effort: a value that can't be made text (a symbol, say) is no failure.
-            out.result = Some(text(&r, &mut ctx).unwrap_or_default());
+            out.result = Some(crate::host::text_bounded(&r, &mut ctx, MAX_VALUE).unwrap_or_default());
             if r.is_boolean() {
                 out.result_bool = Some(r.to_boolean());
             } else if r.is_null() {

@@ -128,6 +128,11 @@ fn to_text(bytes: &[u8]) -> String {
 /// An element of that name anywhere else (a data node, inside the template) is not it. XML that
 /// doesn't parse, or has a DTD, asks for nothing.
 pub(crate) fn requires_dynamic_render(xdp: &str) -> bool {
+    // The parser descends by element nesting: a document too deep for the rest of the XFA code
+    // is refused before it can overflow the stack, and asks for nothing.
+    if crate::xml_nesting_depth(xdp) > crate::MAX_XML_DEPTH {
+        return false;
+    }
     let opts = crate::xml::ParsingOptions { allow_dtd: false, nodes_limit: MAX_XDP_NODES };
     let Ok(doc) = crate::xml::Document::parse_with_options(xdp, opts) else { return false };
     let root = doc.root_element();

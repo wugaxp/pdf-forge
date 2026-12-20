@@ -379,7 +379,7 @@ pub(crate) struct FillInput<'a> {
     pub signature: Option<&'a SavedSignature>,
     pub initials: Option<&'a SavedSignature>,
     pub author: &'a str,
-    pub date_text: &'a Result<String, String>,
+    pub date_text: &'a Result<std::sync::Arc<str>, String>,
     pub fill_text: &'a mut Option<TypeBox>,
     pub member: &'a mut Option<(CellAt, CellAt)>,
 }

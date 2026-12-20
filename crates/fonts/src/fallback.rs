@@ -21,9 +21,10 @@
 //!    published metrics apply, so this is as close to right as a substitution gets.
 //! 3. craft-fonts holds that exact family. Never another family — see [`crate::embedding`].
 //! 4. The descendant font's `/CIDSystemInfo /Ordering` names a script, and craft-fonts has a face
-//!    for it. Today that means Adobe-Japan1.
-//! 5. The ordering names a script we have **no** licensed face for (GB1, CNS1, Korea1). There is
-//!    no honest substitute, so the chain reports none: the caller draws nothing and can say why.
+//!    for it (Adobe-Japan1, GB1, CNS1, Korea1).
+//! 5. The ordering names a script the build has no licensed face for (craft-fonts is optional).
+//!    There is no honest substitute, so the chain reports none: the caller draws nothing and can
+//!    say why.
 //! 6. Otherwise, the nearest of the standard 14 by `/FontDescriptor /Flags` — serif, fixed pitch,
 //!    bold and italic. This step always succeeds, so a simple font is never left without a face.
 
@@ -149,15 +150,16 @@ impl Substitution {
     }
 }
 
-/// CID orderings we recognise, and whether a craft-fonts face may exist for them.
+/// CID orderings we recognise, and the craft-fonts script tag that may have a face for them.
 ///
 /// `Identity` is not a script: it says the codes are glyph ids, so it tells us nothing about
 /// which face would suit and the chain falls through to the flags.
 fn script_for(ordering: &str) -> Option<&'static str> {
     match ordering {
         "Japan1" => Some("Jpan"),
-        // Registered orderings the chain maps to no craft-fonts face.
-        "GB1" | "CNS1" | "Korea1" | "KR" => Some(""),
+        "GB1" => Some("Hans"),
+        "CNS1" => Some("Hant"),
+        "Korea1" | "KR" => Some("Kore"),
         _ => None,
     }
 }
@@ -180,8 +182,10 @@ pub fn substitute(req: &Request<'_>) -> Substitution {
         return at(Face::Craft(f), Why::ExactCraftFamily);
     }
     if let Some(script) = req.ordering.and_then(script_for) {
-        // A script we hold a face for; otherwise there is no honest substitute to offer.
-        return match crate::CRAFT_FONTS.iter().find(|f| f.has_script(script)) {
+        // A script we hold a face for; otherwise there is no honest substitute to offer. Korean
+        // faces may carry either of the script tags the build input uses for Hangul.
+        let face = crate::CRAFT_FONTS.iter().find(|f| f.has_script(script) || script == "Kore" && f.has_script("Hang"));
+        return match face {
             Some(f) => at(Face::Craft(f), Why::ScriptFace),
             None => at(Face::None, Why::NoFaceForScript),
         };
@@ -290,16 +294,23 @@ mod tests {
     }
 
     #[test]
-    fn a_script_with_no_licensed_face_reports_none_rather_than_latin() {
-        // The user's Chinese PDF draws nothing. The point of this is that we can now say so,
+    fn cjk_scripts_depend_on_craft_fonts_and_say_which_they_got() {
+        // The Simplified, Traditional and Korean faces are optional build input like Japanese:
+        // when present they stand in by script, and when not the chain declines with a reason
         // instead of quietly standing Helvetica in and showing the wrong glyphs.
-        for ordering in ["GB1", "CNS1", "Korea1", "KR"] {
+        for (ordering, script) in [("GB1", "Hans"), ("CNS1", "Hant"), ("Korea1", "Kore"), ("KR", "Kore")] {
             let s = substitute(&req("SomeCJKFont", false, 0, Some(ordering)));
-            assert_eq!(s.face, Face::None, "{ordering}");
-            assert_eq!(s.why, Why::NoFaceForScript, "{ordering}");
-            assert_eq!(s.face_name(), None);
-            assert!(!s.why.is_faithful());
-            assert!(s.why.note().contains("no licensed face"), "{ordering}");
+            assert!(!s.why.is_faithful(), "{ordering}: a substitution is never faithful");
+            if crate::CRAFT_FONTS.iter().any(|f| f.has_script(script) || script == "Kore" && f.has_script("Hang")) {
+                assert_eq!(s.why, Why::ScriptFace, "{ordering}");
+                assert!(matches!(s.face, Face::Craft(_)), "{ordering}");
+                assert!(s.face_name().is_some_and(|n| !n.is_empty()), "{ordering}");
+            } else {
+                assert_eq!(s.face, Face::None, "{ordering}");
+                assert_eq!(s.why, Why::NoFaceForScript, "{ordering}");
+                assert_eq!(s.face_name(), None);
+                assert!(s.why.note().contains("no licensed face"), "{ordering}");
+            }
         }
     }
 

@@ -5,6 +5,19 @@ pub(crate) fn page_list(doc: &Document) -> Vec<pdfcraft_model::Page> {
     pdfcraft_model::pages(doc)
 }
 
+/// A page-walk entry with the page's own dictionary as the object graph holds it now laid over
+/// the inherited attributes the walk filled in: a step that changed the page reads its change
+/// back without walking the whole page tree again.
+pub(crate) fn live_page(doc: &Document, walk: &pdfcraft_model::Page) -> pdfcraft_model::Page {
+    let live = doc.get(walk.obj);
+    let Some(dict_live) = live.as_dict() else { return walk.clone() };
+    let mut dict = walk.dict.clone();
+    for (key, value) in dict_live.iter() {
+        dict.set(key.clone(), value.clone());
+    }
+    pdfcraft_model::Page { obj: walk.obj, dict }
+}
+
 pub(crate) fn check(pages: &[usize], count: usize) -> Result<(), EditError> {
     match pages.iter().find(|p| **p >= count) {
         Some(p) => Err(EditError::NoSuchPage(*p)),
@@ -40,9 +53,13 @@ pub(crate) fn add_resources(doc: &mut Document, page: &pdfcraft_model::Page, opa
     add_page_resources(doc, page, opacity, &faces)
 }
 
-/// The fonts a page draws with: its own resources' or the ones it inherits.
+/// The fonts a page draws with: its own resources' or the ones it inherits, read from the live
+/// page object when a step already changed its resources after the page walk.
 pub(crate) fn page_fonts(doc: &Document, page: &pdfcraft_model::Page) -> Dict {
-    let res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let live = doc.get(page.obj);
+    let own = live.as_dict().and_then(|d| d.get(b"Resources")).cloned();
+    let current = own.or_else(|| page.dict.get(b"Resources").cloned());
+    let res = current.as_ref().map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default()
 }
 
@@ -68,9 +85,13 @@ pub(crate) fn free_font_name(doc: &Document, fonts: &Dict, preferred: &str, base
     (1..=fonts.len().saturating_add(1)).map(|k| format!("{preferred}_{k}")).find(|name| usable(name)).unwrap_or_else(|| preferred.to_string())
 }
 
-/// Add `fonts` (resource name, font) to the page's own resources.
+/// Add `fonts` (resource name, font) to the page's own resources, starting from the resources
+/// the live page object holds now: a font another step added since the page walk stays.
 pub(crate) fn add_page_fonts(doc: &mut Document, page: &pdfcraft_model::Page, fonts: &Dict) -> Result<(), EditError> {
-    let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+    let live = doc.get(page.obj);
+    let own = live.as_dict().and_then(|d| d.get(b"Resources")).cloned();
+    let current = own.or_else(|| page.dict.get(b"Resources").cloned());
+    let mut res = current.as_ref().map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
     let mut all = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
     for (name, font) in fonts.iter() {
         all.set(name.clone(), font.clone());
@@ -232,9 +253,16 @@ pub(crate) fn isolation(doc: &Document, list: &[Object]) -> Isolation {
         data.push(bytes);
     }
     let pieces = pdfcraft_content::Pieces::join(&data);
-    // Stops at the operator ceiling: a stream of short operators is refused before the
-    // isolation checks walk it. (craft-pdf's `Pieces::parse` parses in full; the byte allowance
-    // above bounds the input.)
+    // Count the operators with the streaming reader first: craft-pdf's `Pieces::parse` keeps
+    // every operator in memory, and a stream of short operators within the byte allowance would
+    // otherwise allocate millions of them before the ceiling is checked.
+    let mut count = 0usize;
+    for _ in pdfcraft_content::ops(pieces.data()) {
+        count += 1;
+        if count > ISOLATION_MAX_OPS {
+            return Isolation::TooLarge;
+        }
+    }
     let parsed = pieces.parse();
     if parsed.ops.len() > ISOLATION_MAX_OPS {
         return Isolation::TooLarge;

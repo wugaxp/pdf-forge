@@ -647,6 +647,14 @@ fn dynamic_rendering_is_read_from_the_configuration_only() {
     let only_data = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><config><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config></xfa:data></xfa:datasets><template/></xdp:xdp>"#;
     assert!(!required(only_data), "a data node shaped like a configuration");
     assert!(required("<config><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config>"), "a bare config packet");
+    // Deeply nested XML is refused before parsing: roxmltree recurses by nesting depth, and a
+    // stack overflow aborts the process.
+    let mut deep = String::from("<config>");
+    deep.push_str(&"<a>".repeat(10_000));
+    deep.push_str("<acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat>");
+    deep.push_str(&"</a>".repeat(10_000));
+    deep.push_str("</config>");
+    assert!(!required(&deep), "ten thousand levels deep asks for nothing");
 }
 
 /// Laying a dynamic form out into its PDF replaces the placeholder page with the template's pages

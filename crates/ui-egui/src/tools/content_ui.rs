@@ -40,16 +40,36 @@ use crate::edit_text_ui::{Typed, TypingHistory};
 /// The first character of a draft that can't be drawn, as the engine decides it (it refuses
 /// such text, #125): outside the standard fonts and not shaped with the Arabic face.
 pub(crate) fn undrawable(d: &TextDraft, memo: &UndrawableMemo) -> Option<char> {
-    // Checked as `finish` will commit it: without trailing whitespace.
-    let t = AddedText { text: d.text.trim_end().to_string(), rect: d.rect, ..d.style.clone() };
+    // Checked as `finish` will commit it: without trailing whitespace. The memo is compared
+    // against the draft's fields before the committed value is built, which allocates; this
+    // runs every frame while the box is open.
+    let trimmed = d.text.trim_end();
     if let Some((key, c)) = memo.borrow().as_ref()
-        && *key == t
+        && same_layout(key, d.rect, trimmed, &d.style)
     {
         return *c;
     }
+    let t = AddedText { text: trimmed.to_string(), rect: d.rect, ..d.style.clone() };
     let c = pdfcraft_engine::first_undrawable(&t);
     *memo.borrow_mut() = Some((t, c));
     c
+}
+
+/// Whether the memoized `key` is what `rect`, `text` and `style` would commit.
+fn same_layout(key: &AddedText, rect: [f64; 4], text: &str, style: &AddedText) -> bool {
+    key.rect == rect
+        && key.text.as_str() == text
+        && key.family == style.family
+        && key.bold == style.bold
+        && key.italic == style.italic
+        && key.size == style.size
+        && key.color == style.color
+        && key.ink == style.ink
+        && key.align == style.align
+        && key.char_spacing == style.char_spacing
+        && key.chinese == style.chinese
+        && key.font_resource == style.font_resource
+        && key.aligns == style.aligns
 }
 
 /// The last draft [`undrawable`] checked and its answer: the check lays the text out (and shapes

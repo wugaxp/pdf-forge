@@ -1,11 +1,11 @@
 use super::globals::{recalculate, relayout};
 use super::host::{HNode, XHost, host};
 use super::instances::{instance_manager, list_object};
-use super::model::{MAX_DEPTH, XfaEffect};
+use super::model::{MAX_DEPTH, MAX_VALUE, XfaEffect};
 use super::props;
 use super::{
     Attribute, Context, JsObject, JsProxy, JsResult, JsString, JsValue, NativeFunction, ObjectInitializer, arg, as_number, clip, error, function,
-    js_string, s, text,
+    js_string, s,
 };
 
 // ── node objects ────────────────────────────────────────────────────────────────────────────
@@ -42,7 +42,7 @@ fn sink_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     if key.as_symbol().is_some() {
         return Ok(JsValue::undefined());
     }
-    match text(&key, ctx)?.as_str() {
+    match crate::host::text_line(&key, ctx)?.as_str() {
         "value" | "toString" | "valueOf" => Ok(s("")),
         _ => sink(ctx),
     }
@@ -202,7 +202,7 @@ fn node_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     if key.as_symbol().is_some() {
         return Ok(JsValue::undefined());
     }
-    let key = text(&key, ctx)?;
+    let key = crate::host::text_line(&key, ctx)?;
     let snapshot = {
         let h = host(ctx)?.borrow();
         let Some(n) = h.nodes.get(idx) else { return Ok(JsValue::undefined()) };
@@ -300,9 +300,9 @@ fn node_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     if key.as_symbol().is_some() {
         return Ok(JsValue::from(true));
     }
-    let key = text(&key, ctx)?;
+    let key = crate::host::text_line(&key, ctx)?;
     let value = arg(args, 2);
-    let value = if value.is_null() || value.is_undefined() { String::new() } else { text(&value, ctx)? };
+    let value = if value.is_null() || value.is_undefined() { String::new() } else { crate::host::text_bounded(&value, ctx, MAX_VALUE)? };
     let mut h = host(ctx)?.borrow_mut();
     let Some(n) = h.nodes.get(idx) else { return Ok(JsValue::from(true)) };
     let som = n.som.to_string();
@@ -385,7 +385,7 @@ pub(super) fn resolver(ctx: &mut Context, from: usize, many: bool) -> JsResult<J
     fn resolve(_: &JsValue, args: &[JsValue], key: &JsObject, ctx: &mut Context) -> JsResult<JsValue> {
         let from = key.get(js_string!("from"), ctx)?.to_number(ctx)? as usize;
         let many = key.get(js_string!("many"), ctx)?.to_boolean();
-        let expr = text(&arg(args, 0), ctx)?;
+        let expr = crate::host::text_with_budget(&arg(args, 0), ctx, super::MAX_PAYLOAD, "expression exceeds the text limit")?;
         let found = resolve_som(&host(ctx)?.borrow(), from, &expr);
         // An expression that runs into an object's properties (`ui.#textEdit`, `border.edge[1]`),
         // for some of the objects it names at least: a child named as the property comes first

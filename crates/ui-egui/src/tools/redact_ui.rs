@@ -16,10 +16,21 @@ const INLINE_SCAN_PAGES: usize = 8;
 /// How long an inline scan may hold the frame before it hands the search to a worker thread.
 /// A page count is only an estimate; this is what actually keeps the window responsive.
 const INLINE_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+/// Most marks one search adds: a broad word or pattern on a large document is held to a bounded
+/// edit, and the rest of the matches are left unmarked and said to be.
+const MAX_SEARCH_MARKS: usize = 5_000;
+
+/// What one redaction search found: the marks to add, whether the scan finished within its
+/// frame budget, and whether it stopped at [`MAX_SEARCH_MARKS`] with matches left unmarked.
+struct SearchHits {
+    edits: Vec<Edit>,
+    finished: bool,
+    truncated: bool,
+}
 
 /// A redaction search scanning a large document off the UI thread.
 pub(crate) struct RedactSearchJob {
-    rx: std::sync::mpsc::Receiver<Result<Vec<Edit>, String>>,
+    rx: std::sync::mpsc::Receiver<Result<SearchHits, String>>,
     doc: pdfcraft_engine::DocId,
     bytes: std::sync::Arc<Vec<u8>>,
     /// The document's edit generation when the scan started: marks read from an older document
@@ -47,31 +58,56 @@ struct RedactScan {
 }
 
 /// Read every page's text and build the marks for the search draft. An inline scan passes its
-/// frame `deadline`: when it runs out, the scan stops with `false` and the partial marks are
-/// dropped, so slow pages cannot hold the UI thread (the caller then scans on a worker thread).
-fn find_redact_edits(scan: &RedactScan, deadline: Option<std::time::Instant>) -> (Vec<Edit>, bool) {
+/// frame `deadline`: when it runs out, the scan stops with `finished: false` and the partial
+/// marks are dropped, so slow pages cannot hold the UI thread (the caller then scans on a worker
+/// thread). Past [`MAX_SEARCH_MARKS`] matches the scan stops and says it was cut short.
+fn find_redact_edits(scan: &RedactScan, deadline: Option<std::time::Instant>) -> SearchHits {
     let RedactScan { bytes, password, pages, needles, mode, pattern, case_sensitive, whole_words, prefs, author } = scan;
     let config = pdfcraft_render::RenderConfig { password: password.as_deref().map(std::sync::Arc::from), ..Default::default() };
     let mut r = pdfcraft_render::PageRenderer::new(bytes.clone(), config);
     let mut edits = Vec::new();
+    let mut truncated = false;
     for (page, page_info) in pages.iter().enumerate() {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return (Vec::new(), false);
+            return SearchHits { edits: Vec::new(), finished: false, truncated: false };
+        }
+        let remaining = MAX_SEARCH_MARKS.saturating_sub(edits.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
         }
         let out = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
         let Some(text) = out.text else { continue };
-        let hits = match mode {
+        // One match past the room left tells whether the search was cut short.
+        let mut hits: Vec<std::ops::Range<usize>> = match mode {
             SearchMode::Patterns => text.find_with(|c| pdfcraft_engine::find_pattern(*pattern, c)),
-            _ => needles.iter().flat_map(|w| text.find_opts(w, *case_sensitive, *whole_words)).collect(),
+            _ => {
+                let mut found = Vec::new();
+                for w in needles {
+                    if found.len() > remaining {
+                        break;
+                    }
+                    let left = remaining.saturating_sub(found.len()).saturating_add(1);
+                    found.extend(text.find_opts_limited(w, *case_sensitive, *whole_words, left));
+                }
+                found
+            }
         };
+        if hits.len() > remaining {
+            hits.truncate(remaining);
+            truncated = true;
+        }
         for h in hits {
             let quads: Vec<[f64; 8]> = text.line_rects(h).into_iter().map(|r| page_info.view_rect_to_quad(r)).collect();
             if !quads.is_empty() {
                 edits.push(prefs.mark(page, quads, author));
             }
         }
+        if truncated {
+            break;
+        }
     }
-    (edits, true)
+    SearchHits { edits, finished: true, truncated }
 }
 
 /// Redaction Tool Properties: what new marks look like once applied.
@@ -244,8 +280,13 @@ pub enum SearchMode {
 pub enum SearchOutcome {
     /// `n` matches were marked for redaction.
     Marked(usize),
+    /// `n` matches were marked for redaction and the search stopped at its mark limit, leaving
+    /// later matches unmarked.
+    Truncated(usize),
     /// The document changed while the search ran, so its marks were dropped.
     DocumentChanged,
+    /// The matches could not be marked (a read-only or certified document, or an edit that failed).
+    Failed,
 }
 
 /// Find text and redact.
@@ -316,17 +357,17 @@ impl PdfCraftApp {
             author: self.comment_prefs.author.clone(),
         };
         self.redact_search.outcome = None;
-        let job = |rx: std::sync::mpsc::Receiver<Result<Vec<Edit>, String>>| RedactSearchJob { rx, doc: id, bytes: bytes.clone(), generation };
+        let job = |rx: std::sync::mpsc::Receiver<Result<SearchHits, String>>| RedactSearchJob { rx, doc: id, bytes: bytes.clone(), generation };
         // The scan reads every page's text. Tests and wasm (no threads) run it now; otherwise only
         // a document of few pages may, and only while the frame's time budget lasts. File size is
         // no guide: a small file can hold hundreds of slow pages, which froze the window.
         let inline = self.run_inline || cfg!(target_arch = "wasm32") || scan.pages.len() <= INLINE_SCAN_PAGES;
         if inline {
             let budget = (!self.run_inline && !cfg!(target_arch = "wasm32")).then_some(std::time::Instant::now() + INLINE_SCAN_BUDGET);
-            let (edits, finished) = find_redact_edits(&scan, budget);
-            if finished {
+            let hits = find_redact_edits(&scan, budget);
+            if hits.finished {
                 let (tx, rx) = std::sync::mpsc::channel();
-                let _ = tx.send(Ok(edits));
+                let _ = tx.send(Ok(hits));
                 self.redact_search_job = Some(job(rx));
                 self.poll_redact_search();
                 return;
@@ -335,8 +376,8 @@ impl PdfCraftApp {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let work = move || {
-            let (edits, _) = find_redact_edits(&scan, None);
-            let _ = tx.send(Ok(edits));
+            let hits = find_redact_edits(&scan, None);
+            let _ = tx.send(Ok(hits));
         };
         #[cfg(not(target_arch = "wasm32"))]
         if std::thread::Builder::new().name("pdfcraft-redact-search".into()).spawn(work).is_err() {
@@ -368,12 +409,14 @@ impl PdfCraftApp {
             return;
         }
         match result {
-            Ok(edits) => {
-                let n = edits.len();
-                if n > 0 {
-                    self.apply_edit_in(job.doc, Edit::Batch { label: "Mark for redaction".into(), edits });
-                }
-                self.redact_search.outcome = Some(SearchOutcome::Marked(n));
+            Ok(hits) => {
+                let n = hits.edits.len();
+                let marked = n == 0 || self.apply_edit_in(job.doc, Edit::Batch { label: "Mark for redaction".into(), edits: hits.edits });
+                self.redact_search.outcome = Some(match (marked, hits.truncated) {
+                    (false, _) => SearchOutcome::Failed,
+                    (true, true) => SearchOutcome::Truncated(n),
+                    (true, false) => SearchOutcome::Marked(n),
+                });
             }
             Err(e) => {
                 self.redact_search.outcome = None;
