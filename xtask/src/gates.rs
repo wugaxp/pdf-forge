@@ -46,6 +46,33 @@ fn metadata() -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
+/// Every tracked text file stays LF: `.gitattributes` sets `* -text`, so a CRLF file is real
+/// content that makes the checkout platform-dependent and buries the real diff.
+pub fn eol(_: &[String]) -> anyhow::Result<()> {
+    let repo = root();
+    let out = Command::new("git").current_dir(&repo).args(["ls-files", "-z"]).output().context("git ls-files")?;
+    if !out.status.success() {
+        bail!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut bad = Vec::new();
+    for raw in out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let rel = String::from_utf8_lossy(raw);
+        let Ok(bytes) = std::fs::read(repo.join(rel.as_ref())) else { continue };
+        // A binary file may hold CR LF bytes; only valid UTF-8 text is held to LF endings.
+        if std::str::from_utf8(&bytes).is_ok() && bytes.windows(2).any(|w| w == b"\r\n") {
+            bad.push(rel.into_owned());
+        }
+    }
+    if !bad.is_empty() {
+        for name in &bad {
+            eprintln!("CRLF: {name}");
+        }
+        bail!("{} tracked text file(s) use CRLF line endings; normalize them to LF", bad.len());
+    }
+    println!("eol: every tracked text file uses LF");
+    Ok(())
+}
+
 pub fn layers(_: &[String]) -> anyhow::Result<()> {
     let crates = layers::from_metadata(&metadata()?).map_err(|e| anyhow!(e))?;
     println!("Dependency layering (plan/architecture.md §3)\n");
@@ -111,6 +138,7 @@ pub fn ci(_: &[String]) -> anyhow::Result<()> {
     let steps: Vec<Step> = vec![
         ("versions", Box::new(|| crate::version::verify(&root()).map_err(anyhow::Error::msg))),
         ("fmt", Box::new(|| run_args(&["fmt", "--all", "--", "--check"]))),
+        ("eol", Box::new(|| eol(&[]))),
         ("pdf-deps", Box::new(|| crate::pdf_deps::run(&root()).map_err(anyhow::Error::msg))),
         ("clippy", Box::new(|| run_args(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
         ("cli-no-default-features", Box::new(|| run_args(&["check", "-p", "pdfcraft-cli", "--no-default-features"]))),

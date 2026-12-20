@@ -27,6 +27,7 @@ const COMMANDS: &[(&str, &str, Command)] = &[
         version_cmd,
     ),
     ("layers", "Enforce the crate dependency layering (plan/architecture.md §3)", gates::layers),
+    ("eol", "Refuse CRLF line endings in tracked text files", gates::eol),
     ("pdf-deps", "Check the pinned shared PDF reader, its backend and the local inspector", |_| {
         pdf_deps::run(&gates::root()).map_err(anyhow::Error::msg)
     }),
@@ -34,7 +35,7 @@ const COMMANDS: &[(&str, &str, Command)] = &[
     ("deny", "Dependency licences, bans, sources and advisories (deny.toml; needs cargo-deny)", gates::deny),
     (
         "ci",
-        "the version-pin agreement check first, then fmt --check, clippy -D warnings, the CLI without default features, test, i18n-report, layers, wasm, license-check (licence documents and attribution; it runs the assets policy), deny, parity (runs every step, then reports each failure)",
+        "the version-pin agreement check first, then fmt --check, the LF line-ending check, clippy -D warnings, the CLI without default features, test, i18n-report, layers, wasm, license-check (licence documents and attribution; it runs the assets policy), deny, parity (runs every step, then reports each failure)",
         gates::ci,
     ),
     ("test", "Workspace tests: cargo nextest (cargo test when it is missing), then doctests", gates::test),
