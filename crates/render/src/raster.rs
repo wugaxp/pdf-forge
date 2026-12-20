@@ -23,13 +23,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use work_queue::{ResultReceiver, WorkQueue};
 
-use hayro::hayro_interpret::font::{FontData, FontQuery};
-use hayro::hayro_interpret::hayro_cmap::CidFamily;
-use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
-use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::AlphaColor;
-use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
-use hayro::{RenderCache, RenderCacheStores, RenderSettings, render_into, render_size};
+use craft_pdf::interpret::font::{FontData, FontQuery};
+use craft_pdf::interpret::hayro_cmap::CidFamily;
+use craft_pdf::interpret::{ExtendedWarning, InterpreterSettings, InterpreterWarning};
+use craft_pdf::raster::{self as shared_raster, Options as RasterOptions, RenderCache};
+use craft_pdf::syntax::Pdf;
+#[cfg(test)]
+use hayro::vello_cpu::color::palette::css::WHITE;
+#[cfg(test)]
+use hayro::{RenderSettings, render_into};
 
 use crate::{Pixels, ReadingColors};
 
@@ -68,6 +70,15 @@ pub struct RenderConfig {
     pub layers: Arc<Vec<(i32, i32, bool)>>,
     /// View ▸ Hide all comments: markup annotations aren't drawn (fields and links still are).
     pub hide_comments: bool,
+    /// Annotations shown or hidden for viewing in place of their Hidden and NoView flags (object
+    /// number, generation, shown): fields a document's page actions and timers showed or hid
+    /// (an animation's frames). Display only; the document never changes.
+    pub annotations: Arc<Vec<(i32, i32, bool)>>,
+    /// Annotations drawn with a form XObject as their normal appearance (object number and
+    /// generation of the annotation, then of the form): push buttons a document's page actions
+    /// and timers gave another icon (`buttonSetIcon`, an animation's frames). Display only; the
+    /// document never changes.
+    pub appearances: Arc<Vec<(i32, i32, i32, i32)>>,
     /// Refuse a whole-page raster that would be reduced by the renderer's hard size caps.
     /// Tiled requests remain available for pages that exceed those caps. Both modes refuse
     /// a raster whose rounded integer dimensions exceed the final pixel-allocation budget.
@@ -81,19 +92,26 @@ pub struct RenderConfig {
     /// Draw a CID font of an Adobe CJK collection that the PDF does not embed with one face already
     /// installed on this machine (see `system_font`). Off by default and on only for on-screen
     /// viewer and preview rasters: exports, printing and OCR render without it, so nothing drawn with an
-    /// installed font is saved or printed (AGENTS.md §1.2, §1.4).
+    /// installed font is saved or printed (licences.md; docs/development.md "Fonts and attribution").
     pub system_fonts: bool,
+    /// The render is output for printing (print as image): the configuration's auto state for
+    /// the View event (ISO 32000-2 §8.11.4.4) is not applied, since printing is not viewing.
+    pub for_print: bool,
     /// Steps of JBIG2 decoding a render may take across the page's images, instead of the usual
     /// `hayro_syntax::MAX_PAGE_JBIG2_WORK`. Those past it aren't drawn, like an image that can't
     /// be decoded.
     pub jbig2_work: Option<u64>,
+    /// Layer visibility overrides for print-preview rasters ([`PRINT_TAG`]), when the document
+    /// prints its layers differently from how they are shown (the Print event's auto state, ISO
+    /// 32000-2 §8.11.4.4): the preview shows the page as it prints. `None`: previews use `layers`.
+    pub print_layers: Option<Arc<Vec<(i32, i32, bool)>>>,
 }
 
 impl RenderConfig {
     /// This configuration for a raster that is only shown on screen (the viewer, Combine
     /// thumbnails, figure previews): installed CJK faces may draw fonts the PDF doesn't embed.
     /// Never use it for anything that can be saved, printed, recognised or returned to an agent
-    /// (AGENTS.md §1.2, §1.4).
+    /// (licences.md; docs/development.md "Fonts and attribution").
     #[must_use]
     pub fn on_screen(self) -> Self {
         Self { system_fonts: true, ..self }
@@ -109,7 +127,10 @@ impl RenderConfig {
         let system_fonts = self.system_fonts;
         InterpreterSettings {
             ocg_overrides: self.layers.clone(),
+            view_auto_state: !self.for_print,
             hide_comments: self.hide_comments,
+            annotation_overrides: self.annotations.clone(),
+            appearance_overrides: self.appearances.clone(),
             font_resolver: Arc::new(move |query| {
                 japanese_fallback(query).or_else(|| system_fonts.then(|| system_fallback(query)).flatten()).or_else(|| standard(query))
             }),
@@ -261,11 +282,23 @@ pub struct RenderedPage {
 /// A non-fatal condition reported while interpreting a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderWarning {
-    /// Content was skipped after the per-page decoded-content budget was exhausted.
+    /// Content was left out at one of the renderer's limits: content past the page's
+    /// decoded-content budget or its JBIG2 allowance, or a picture whose JBIG2 mask is past a
+    /// decoder limit.
     ContentTruncated,
     /// A colour could not be computed (a colour space that cannot be read, or a Separation or
     /// DeviceN tint transform that cannot be evaluated) and was painted in a fallback colour.
     ColourFallback,
+    /// An image's `/Indexed` colour space is malformed (ISO 32000-2 §8.6.6.3), so the image may be
+    /// drawn wrongly or not at all. It is drawn recovered when it can be: indices past a lookup
+    /// table shorter than m × (hival + 1) bytes in black, a `hival` past 255 taken as 255, a real
+    /// one truncated, or (a `hival` below zero or not a number) the image in DeviceGray. With no
+    /// lookup table at all (missing, not a string or a stream, or a stream that does not decode)
+    /// it is not drawn. Reported once per page however many images it affects.
+    MalformedIndexedImage,
+    /// A Type 3 font without the `/Widths` it requires (ISO 32000-2 Table 110) was used; its
+    /// glyphs were spaced by the widths their glyph procedures give.
+    Type3WidthsMissing,
 }
 
 /// Counters for work performed by a renderer or render pool.
@@ -355,16 +388,24 @@ fn render_page<'a>(
     config: &RenderConfig,
     req: RenderRequest,
 ) -> Result<Output, (String, bool)> {
-    // Print previews share the viewer pool, but must use the output font policy. Keep the
-    // caller's cancellation/warning hooks, layers and annotation settings. A fresh cache is
-    // essential: hayro keys cached fonts by PDF dictionary, not by the font resolver, so the
-    // viewer cache could supply an installed face even after changing the resolver (and a
-    // cached missing font from print preview could blank the viewer on switching back).
+    // Print previews share the viewer pool, but must use the output font policy and the layers
+    // as they print (`print_layers`). Keep the caller's cancellation/warning hooks and annotation
+    // settings, except what a document's scripts show while it is read (`annotations`,
+    // `appearances`), which never prints. A fresh cache is essential: hayro keys cached fonts by PDF dictionary, not by the
+    // font resolver, so the viewer cache could supply an installed face even after changing the
+    // resolver (and a cached missing font from print preview could blank the viewer on switching
+    // back); nothing drawn with the viewer's layers is reused either.
     let print_settings;
     let print_cache;
-    let (settings, cache) = if config.system_fonts && req.tag & PRINT_TAG != 0 {
+    let print = req.tag & PRINT_TAG != 0;
+    let print_layers = config.print_layers.as_ref().filter(|_| print);
+    let live = !settings.annotation_overrides.is_empty() || !settings.appearance_overrides.is_empty();
+    let (settings, cache) = if print && (config.system_fonts || print_layers.is_some() || live) {
         print_settings = InterpreterSettings {
             font_resolver: RenderConfig { system_fonts: false, ..config.clone() }.settings().font_resolver,
+            ocg_overrides: print_layers.cloned().unwrap_or_else(|| settings.ocg_overrides.clone()),
+            annotation_overrides: Arc::default(),
+            appearance_overrides: Arc::default(),
             ..settings.clone()
         };
         print_cache = RenderCache::new();
@@ -376,79 +417,91 @@ fn render_page<'a>(
     if req.kind == RequestKind::Text {
         return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
             Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
-            Ok(None) => Err((format!("page {} does not exist", req.page + 1), false)),
-            Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)),
+            Ok(None) => Err((format!("page {} does not exist", req.page.saturating_add(1)), false)),
+            Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
         };
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         let pages = pdf.pages();
-        let page = pages.get(req.page).ok_or_else(|| format!("page {} does not exist", req.page + 1))?;
+        let page = pages.get(req.page).ok_or_else(|| (format!("page {} does not exist", req.page.saturating_add(1)), false))?;
         let (w, h) = page.render_dimensions();
         if !(w.is_finite() && h.is_finite()) || w < 0.5 || h < 0.5 {
-            return Err(format!("page {} has an empty or invalid page box ({w}×{h} pt)", req.page + 1));
+            return Err((format!("page {} has an empty or invalid page box ({w}×{h} pt)", req.page.saturating_add(1)), false));
         }
         // Reading colours: the page clears to the setting's background, and solid text and
         // line-art paints are remapped (images and patterns never are). Off renders as before.
-        let (bg_color, color_replacement) = match reading.params {
-            Some(p) => (AlphaColor::from_rgb8(p.background[0], p.background[1], p.background[2]), Some(hayro::ColorReplacement::from(p))),
-            None => (WHITE, None),
+        let (background, color_replacement) = match reading.params {
+            Some(p) => ([p.background[0], p.background[1], p.background[2], 255], Some(shared_raster::ColorReplacement::from(p))),
+            None => ([255; 4], None),
         };
-        let bg_color = if config.transparent { TRANSPARENT } else { bg_color };
-        let rs = match req.tile {
+        let background = if config.transparent { [0; 4] } else { background };
+        let options = match req.tile {
             // Tiles are bounded by construction, so the page itself may be arbitrarily large.
             Some(t) => {
                 let scale = req.scale.clamp(0.01, 400.0);
                 let (tw, th) = (t.w.clamp(1, 4096), t.h.clamp(1, 4096));
-                RenderSettings {
-                    x_scale: scale,
-                    y_scale: scale,
-                    width: Some(tw as u16),
-                    height: Some(th as u16),
-                    x_offset: t.x as f32,
-                    y_offset: t.y as f32,
-                    bg_color,
+                RasterOptions {
+                    scale: [scale, scale],
+                    size: Some([tw, th]),
+                    offset: [t.x as f32, t.y as f32],
+                    background,
                     color_replacement,
+                    ..Default::default()
                 }
             }
             None => {
                 let scale = effective_scale(w, h, req.scale);
                 if config.reject_oversize && (!(req.scale.is_finite() && req.scale > 0.0) || req.scale > scale) {
-                    return Err(format!(
-                        "requested page {} raster scale {req_scale} exceeds renderer limits (maximum scale {scale})",
-                        req.page + 1,
-                        req_scale = req.scale
+                    return Err((
+                        format!(
+                            "requested page {} raster scale {req_scale} exceeds renderer limits (maximum scale {scale})",
+                            req.page.saturating_add(1),
+                            req_scale = req.scale
+                        ),
+                        false,
                     ));
                 }
                 // hayro floors the size when none is given, losing the partial edge pixels. The
-                // scale keeps each side within MAX_SIDE (give or take float noise), so it fits u16.
-                let side = |pt: f32| device_pixels(pt, scale).min(MAX_SIDE as u32) as u16;
-                RenderSettings {
-                    x_scale: scale,
-                    y_scale: scale,
-                    width: Some(side(w)),
-                    height: Some(side(h)),
-                    bg_color,
+                // scale keeps each side within MAX_SIDE (give or take float noise), so it fits u32.
+                let side = |pt: f32| device_pixels(pt, scale).min(MAX_SIDE as u32);
+                RasterOptions {
+                    scale: [scale, scale],
+                    size: Some([side(w), side(h)]),
+                    offset: [0.0, 0.0],
+                    background,
                     color_replacement,
                     ..Default::default()
                 }
             }
         };
         // Rendered straight into a buffer of whole pixels, which the GUI takes over as is.
-        let (w, h) = render_size(page, &rs);
-        if u64::from(w).checked_mul(u64::from(h)).is_none_or(|pixels| pixels > MAX_PIXELS as u64) {
-            return Err(format!("page {} raster size {w}x{h} exceeds renderer pixel limit", req.page + 1));
-        }
-        let mut pixels = Pixels::zeroed(w.into(), h.into()).ok_or_else(|| format!("page {} is too large to render", req.page + 1))?;
+        let [w, h] = shared_raster::dimensions(page, &options).map_err(|error| match error {
+            shared_raster::Error::OutputLimit => {
+                let [rw, rh] = options.size.unwrap_or([0, 0]);
+                (format!("page {} raster size {rw}x{rh} exceeds renderer pixel limit", req.page.saturating_add(1)), false)
+            }
+            other => (other.to_string(), false),
+        })?;
+        let (pw, ph) = (
+            usize::try_from(w).map_err(|_| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?,
+            usize::try_from(h).map_err(|_| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?,
+        );
+        let mut pixels = Pixels::zeroed(pw, ph).ok_or_else(|| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?;
         // Previews render at low detail (tiny images are skipped); finals always draw all.
         let mut preview_settings = settings.clone();
         preview_settings.preview = req.preview;
-        render_into(page, cache, &preview_settings, &rs, pixels.bytes_mut());
-        Ok((w.into(), h.into(), pixels, None))
+        // A print preview shows what prints, and printing is not the View event.
+        preview_settings.view_auto_state &= req.tag & PRINT_TAG == 0;
+        shared_raster::render_into(page, cache, &preview_settings, &options, pixels.bytes_mut()).map_err(|error| match error {
+            shared_raster::Error::BackendPanic => (format!("renderer crashed on page {}", req.page.saturating_add(1)), true),
+            other => (other.to_string(), false),
+        })?;
+        Ok((w, h, pixels, None))
     }));
     match result {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err((e, false)),
-        Err(panic) => Err((format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)),
+        Ok(Err(e)) => Err(e),
+        Err(panic) => Err((format!("renderer crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
     }
 }
 
@@ -618,17 +671,30 @@ fn finish(req: RenderRequest, start: Stopwatch, r: Result<Output, (String, bool)
 }
 
 fn warning_settings(settings: &InterpreterSettings, warnings: Arc<Mutex<Vec<RenderWarning>>>) -> InterpreterSettings {
-    let target = warnings;
+    let target = warnings.clone();
+    let extended_target = warnings;
     InterpreterSettings {
         warning_sink: Arc::new(move |warning| {
             // Nested forms, Type 3 glyphs and patterns are interpreted again and each reports the
-            // exhausted budget, or the colours that fell back: once per page is enough.
+            // exhausted budget: each warning is recorded once per page.
             let warning = match warning {
                 InterpreterWarning::ContentTruncated => RenderWarning::ContentTruncated,
-                InterpreterWarning::ColorFallback => RenderWarning::ColourFallback,
                 InterpreterWarning::UnsupportedFont | InterpreterWarning::ImageDecodeFailure => return,
             };
             let mut warnings = lock(&target);
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }),
+        extended_warning_sink: Arc::new(move |warning| {
+            // Colours that fell back, malformed indexed colour spaces, and Type 3 fonts without
+            // `/Widths`: each warning is recorded once per page.
+            let warning = match warning {
+                ExtendedWarning::ColorFallback => RenderWarning::ColourFallback,
+                ExtendedWarning::MalformedIndexedImage => RenderWarning::MalformedIndexedImage,
+                ExtendedWarning::Type3WidthsMissing => RenderWarning::Type3WidthsMissing,
+            };
+            let mut warnings = lock(&extended_target);
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
@@ -649,30 +715,13 @@ pub struct PageRenderer {
     settings: InterpreterSettings,
     stats: RenderStats,
     surfaces: SurfaceCache,
-    /// This document's render caches. A `RenderCache` borrows its document (its fonts hold it),
-    /// so one cannot live here beside the `Pdf` it would borrow — a self-reference safe Rust
-    /// cannot express — and every render builds a fresh cache instead. What carries across
-    /// renders is the caches' [`RenderCacheStores`]: decoded images, colour spaces and ICC
-    /// profiles read once for the document ([`decoded_image_decodes`](Self::decoded_image_decodes)
-    /// counts the reads). Fonts and glyph outlines are rebuilt per render. The stores key on
-    /// positions and contents in the file, which never changes here (the panic re-parse reads
-    /// the same bytes), so their hits stay correct for the renderer's whole life.
-    stores: RenderCacheStores,
 }
 
 impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
         let pdf = parse(&bytes, config.password.as_deref());
         let settings = config.settings();
-        Self {
-            bytes,
-            config,
-            pdf,
-            settings,
-            stats: RenderStats { parser_builds: 1, ..RenderStats::default() },
-            surfaces: SurfaceCache::new(),
-            stores: RenderCacheStores::new(),
-        }
+        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() }, surfaces: SurfaceCache::new() }
     }
 
     pub fn page_count(&self) -> usize {
@@ -682,12 +731,6 @@ impl PageRenderer {
     /// Snapshot the work counters collected by this renderer.
     pub fn stats(&self) -> RenderStats {
         self.stats
-    }
-
-    /// How many images this renderer has decoded (its stores' misses): diagnostics and bench
-    /// hooks — a count that stops growing says later renders reuse the decoded images.
-    pub fn decoded_image_decodes(&self) -> usize {
-        self.stores.decoded_image_decodes()
     }
 
     /// Extract one page for statistics, with semantic exclusions. Never rasterizes or panics.
@@ -717,7 +760,7 @@ impl PageRenderer {
         let Some(pdf) = self.pdf.as_ref() else {
             return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
         };
-        let cache = self.stores.new_cache();
+        let cache = RenderCache::new();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let settings = warning_settings(&self.settings, warnings.clone());
         let r = render_with_surface(pdf, &cache, &settings, &self.config, req, &mut self.surfaces);
@@ -732,7 +775,7 @@ impl PageRenderer {
 }
 
 fn parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Pdf> {
-    catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes.clone(), password.unwrap_or("")).ok())).ok().flatten()
+    crate::backend::open(bytes.clone(), password).ok()
 }
 
 pub(crate) fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
@@ -744,8 +787,7 @@ mod tests;
 
 /// The fork's own hardening, whose checks ran in this file's former inline `mod tests`
 /// (their names unchanged): whole-page surfaces answer the tiles of a tiled page, capped at two
-/// surfaces and [`MAX_SURFACE_PIXELS`] pixels together; one document's images, colour spaces
-/// and ICC profiles are read once for a [`PageRenderer`]'s whole life; and
+/// surfaces and [`MAX_SURFACE_PIXELS`] pixels together; and
 /// [`RenderPool::replace_bytes`] swaps a pool's document under its running workers. Upstream's
 /// tests moved to [`tests`]; these cover only what this fork keeps.
 #[cfg(test)]
@@ -772,32 +814,6 @@ endstream endobj
 5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R >> endobj
 trailer << /Root 1 0 R >>
 %%EOF";
-
-    /// A page whose stream objects 5, 6, … are `objects` (dictionary, data), drawn by `content`
-    /// with `resources`, on a 130 × 70 pt page.
-    fn image_cache_pdf(content: &str, resources: &str, objects: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut pdf = format!(
-            "%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 130 70] /Contents 4 0 R /Resources {resources} >> endobj
-4 0 obj << /Length {} >> stream
-{content}
-endstream endobj
-",
-            content.len()
-        )
-        .into_bytes();
-        for (i, (dict, data)) in objects.iter().enumerate() {
-            pdf.extend(format!("{} 0 obj {dict} stream\n", i + 5).bytes());
-            pdf.extend_from_slice(data);
-            pdf.extend_from_slice(b"\nendstream endobj\n");
-        }
-        pdf.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF");
-        pdf
-    }
-
-    const ONE_PIXEL_RGB: &str = "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>";
 
     /// One tiny tile of a page is rendered on its own: rendering the whole page for it would
     /// cost far more than the tile. But tiles a page is actually read in (the second of the
@@ -904,31 +920,6 @@ endstream endobj
         let tile = Tile { x: 9, y: 9, w: 2, h: 2 };
         let (_, _, out, _) = tile_from_surface(&surface, tile).expect("a bounded tile always fits");
         assert!(out.iter().all(|&b| b == 0), "a tile past the page's bottom right corner is all zeroes");
-    }
-
-    /// A `PageRenderer` decodes the document's images once for its whole life: every render
-    /// builds a cache of its own, but they all share the cache's stores (`PageRenderer` cannot
-    /// keep a cache borrowing its document across `&mut self` renders; the stores borrow
-    /// nothing and are what persists).
-    #[test]
-    fn images_are_decoded_once_across_page_renderer_renders() {
-        let pdf = image_cache_pdf(
-            // The image at two sizes: one decode serves both (patch 32), and one serves both
-            // renders.
-            "q 50 0 0 50 10 10 cm /A Do Q q 40 0 0 40 80 15 cm /A Do Q",
-            "<< /XObject << /A 5 0 R >> >>",
-            &[(ONE_PIXEL_RGB, b"\xff\x00\x00")],
-        );
-        let req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 0, preview: false };
-        let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
-        let first = r.render(req);
-        assert!(first.error.is_none(), "{:?}", first.error);
-        let decoded = r.decoded_image_decodes();
-        assert!(decoded >= 1, "the image decoded through the stores");
-        let second = r.render(req);
-        assert!(second.error.is_none(), "{:?}", second.error);
-        assert_eq!(second.rgba, first.rgba, "the second render draws the same pixels");
-        assert_eq!(r.decoded_image_decodes(), decoded, "the second render decoded the image again");
     }
 
     /// Poll one pool until it answers (a loaded CI machine runs many render tests at once).

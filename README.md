@@ -12,16 +12,16 @@
 > **Fork notice**
 >
 > PDF Forge is a personal fork of
-> [storytold/pdfcraft](https://github.com/storytold/pdfcraft), based on upstream **v0.19.0**,
-> upstream's newest tag at the migration. It is **not affiliated with or
+> [storytold/pdfcraft](https://github.com/storytold/pdfcraft), based on upstream **v0.23.2**,
+> upstream's newest release at the migration. It is **not affiliated with or
 > endorsed by the ArtCraft team**. The ArtCraft name, wordmark and logo files have been removed;
 > this fork is distributed under the upstream project's MIT OR Apache-2.0 license.
 
 ## What PDF Forge changes
 
-The genuine fork delta: everything below differs from upstream v0.19.0, the range
-`git diff v0.19.0..HEAD`. Behaviour upstream already shipped is listed separately under
-[Inherited from upstream](#inherited-from-upstream-v0190) and is not claimed here.
+The genuine fork delta: everything below differs from upstream v0.23.2, the range
+`git diff v0.23.2..HEAD`. Behaviour upstream already shipped is listed separately under
+[Inherited from upstream](#inherited-from-upstream-v0232) and is not claimed here.
 
 ### Safety
 
@@ -78,7 +78,7 @@ The genuine fork delta: everything below differs from upstream v0.19.0, the rang
   and at upstream, the ArtCraft community links are gone, and `docs/brand/` holds this fork's own
   icon, mark and wordmark (trademark terms in `docs/brand/LICENSE-brand.txt`).
 
-## Inherited from upstream v0.19.0
+## Inherited from upstream v0.23.2
 
 Unchanged from upstream — not this fork's work, and not claimed above:
 
@@ -125,7 +125,7 @@ The CLI is `target/release/pdfcraft-cli`. The desktop app is `target/release/pdf
 
 ## Branch and upstream
 
-This is **PDF Forge 0.19.0**, based on upstream **v0.19.0** (upstream's newest tag at the
+This is **PDF Forge 0.23.2**, based on upstream **v0.23.2** (upstream's newest release at the
 migration); the fork's workspace version records that base.
 
 To follow upstream:

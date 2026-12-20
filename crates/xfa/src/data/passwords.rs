@@ -24,10 +24,15 @@ fn acro_password_fields(doc: &Document) -> Option<Vec<(String, String)>> {
     };
     struct AcroWalk<'a> {
         doc: &'a Document,
-        seen: std::collections::HashSet<ObjRef>,
+        /// Each field reached, with what it was reached with: its parent's name, type, flags and
+        /// default, which decide what it classifies as.
+        seen: std::collections::HashMap<ObjRef, Reach>,
+        /// Fields past the depth limit, with what they were reached with. One reached again from
+        /// another root in the same way was classified there; any other is not fully read.
+        cut: Vec<(ObjRef, Reach)>,
         out: Vec<(String, String)>,
-        truncated: bool,
     }
+    type Reach = (String, Option<Vec<u8>>, i64, Option<String>);
     impl AcroWalk<'_> {
         fn walk(
             &mut self,
@@ -39,12 +44,18 @@ fn acro_password_fields(doc: &Document) -> Option<Vec<(String, String)>> {
             depth: usize,
         ) {
             if depth > MAX_ACRO_DEPTH {
-                self.truncated |= items.iter().filter_map(Object::as_ref).any(|r| !self.seen.contains(&r));
+                let reach: Reach = (parent_name.to_string(), inherited_ft.map(<[u8]>::to_vec), inherited_ff, inherited_dv.map(str::to_string));
+                self.cut.extend(items.iter().filter_map(Object::as_ref).map(|r| (r, reach.clone())));
                 return;
             }
             for item in items {
                 let Some(r) = item.as_ref() else { continue };
-                if !self.seen.insert(r) {
+                let reach: Reach = (parent_name.to_string(), inherited_ft.map(<[u8]>::to_vec), inherited_ff, inherited_dv.map(str::to_string));
+                // The reach a field was classified with stays: a later visit that skips it classified
+                // nothing, so it must not stand in for the cut-off one.
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.seen.entry(r) {
+                    slot.insert(reach);
+                } else {
                     continue;
                 }
                 let obj = self.doc.get(r);
@@ -73,9 +84,12 @@ fn acro_password_fields(doc: &Document) -> Option<Vec<(String, String)>> {
             }
         }
     }
-    let mut w = AcroWalk { doc, seen: std::collections::HashSet::new(), out: Vec::new(), truncated: false };
+    let mut w = AcroWalk { doc, seen: std::collections::HashMap::new(), cut: Vec::new(), out: Vec::new() };
     w.walk(&top, "", None, 0, None, 0);
-    (!w.truncated).then_some(w.out)
+    // Decided once every root has been visited: a branch cut deep down may be reached shallower
+    // from a later root, and is then read in full.
+    let incomplete = w.cut.iter().any(|(r, reach)| w.seen.get(r) != Some(reach));
+    (!incomplete).then_some(w.out)
 }
 
 /// The `Want` entries needed to restore password fields in `doc`'s datasets packet to their
@@ -89,13 +103,15 @@ fn password_dataset_wants(doc: &Document) -> Result<Vec<Want>, XfaError> {
     if datasets_stream_ref(doc).is_none() {
         return Ok(Vec::new());
     }
-    let Ok(Some(packet)) = datasets_packet(doc) else { return Ok(Vec::new()) };
-    let Some(data) = parse_datasets_packet(&packet) else { return Ok(Vec::new()) };
+    // Checked before the packet is read: a packet that can't be parsed leaves nothing to clear, but
+    // a form whose fields can't all be found is refused whatever the packet holds.
     let Some(acro_fields) = acro_password_fields(doc) else {
         return Err(XfaError::Malformed(
             "the form's fields nest too deeply to find every password field, so typed passwords could not be removed from its XFA data".into(),
         ));
     };
+    let Ok(Some(packet)) = datasets_packet(doc) else { return Ok(Vec::new()) };
+    let Some(data) = parse_datasets_packet(&packet) else { return Ok(Vec::new()) };
     Ok(with_template(doc, None, |tpl| {
         let mut candidates: Vec<(String, DataPath, String)> = Vec::new();
         let mut seen = std::collections::HashSet::new();

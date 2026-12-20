@@ -30,8 +30,8 @@ mod layers;
 mod prune;
 
 use layers::strip_hidden_layers;
-use prune::{extgstate_font, prune_form_resources};
-pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns};
+use prune::{clip_out, extgstate_font, prune_form_resources};
+pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns, unlink_undrawn};
 
 /// Fail closed when a reachable object still names a stream in `replaced` (one this pass
 /// rewrote) without drawing it. A structure-tree `/MCR` that was not repointed, a name tree, a
@@ -146,6 +146,14 @@ pub(crate) const MAX_DEPTH: usize = 50;
 // A form a reader still shows must be walkable here, or a redaction removes content that is
 // visible; the build says so rather than a test, so the two limits cannot drift apart.
 const _: () = assert!(MAX_DEPTH >= pdfcraft_edit::text::MAX_FORM_DEPTH);
+/// Bounds on the removed text collected for the metadata check (#2448).
+const MAX_RUNS: usize = 100_000;
+const MAX_RUN_BYTES: usize = 64 * 1024;
+/// The removed text kept for the whole document, in bytes. A glyph's `/ToUnicode` text has no
+/// length limit, so a short content stream can make many runs of nearly [`MAX_RUN_BYTES`] each,
+/// on every page; past this the rest is not kept and the metadata check fails closed, as for
+/// any other text it couldn't keep (review on #2539).
+pub(crate) const MAX_REMOVED_BYTES: usize = 16 * 1024 * 1024;
 
 /// The clip box before any clipping path: unbounded, so an unclipped shading reaches a mark
 /// wherever it lies. The box only meets `intersect` and `overlaps`, which take infinities.
@@ -193,6 +201,12 @@ struct Gs {
     scale: f64,
     leading: f64,
     rise: f64,
+    /// The stroke parameters that widen a painted path beyond its construction points.
+    line_width: f64,
+    miter_limit: f64,
+    line_join: i64,
+    /// `J` / ExtGState `/LC`: a projecting square cap (2) reaches past the endpoint's corner.
+    line_cap: i64,
     /// The tiling or shading pattern selected as the fill colour (`/Name scn`), and as the stroke
     /// colour (`/Name SCN`). Part of the graphics state, so `q`/`Q` save and restore them with
     /// everything else. A pattern's cell is a content stream of its own and this pass does not
@@ -208,12 +222,6 @@ struct Gs {
     /// clipping paths in force (and form bounding boxes). Clips this pass does not track (text
     /// clipping modes) only make it wider, so a hit test on it is conservative.
     clip: [f64; 4],
-    /// The stroke parameters that widen a painted path beyond its construction points.
-    line_width: f64,
-    miter_limit: f64,
-    line_join: i64,
-    /// `J` / ExtGState `/LC`: a projecting square cap (2) reaches past the endpoint's corner.
-    line_cap: i64,
     /// A Type 3 font's glyph box in text space per unit of font size: its `/FontBBox` through its
     /// whole `/FontMatrix`, translation included, which the metrics' box leaves out.
     glyph_box: Option<[f64; 4]>,
@@ -252,12 +260,20 @@ pub(crate) struct Output {
     /// Apply mode met vertical-writing text (which it cannot remove) while a redaction region was
     /// in force: the operation must fail closed rather than leave that text under the mark.
     pub vertical: bool,
+    /// Apply mode met text in a font whose CMap dropped codespace ranges while a redaction region
+    /// was in force: which text its strings hold is a guess, so the operation must fail closed.
+    pub dropped_codes: bool,
     /// The content holds an inline image the renderer reads no image for
     /// ([`pdfcraft_content::Parsed::ambiguous_images`]): what this scope placed after it may not
     /// be what the page shows, so a redaction must not trust it.
     pub ambiguous: bool,
+    /// The content holds bytes the parser can't read ([`pdfcraft_content::Parsed::skipped`]), in
+    /// this scope or a nested form: the walk reads past them, so text they hide (a stray `)` in a
+    /// `TJ` array, say), which other readers may still draw, is neither found nor removed, and a
+    /// rewrite would drop the bytes but keep the strings. A redaction must not trust it.
+    pub unparsed: bool,
     pub tag_changes: Vec<(ObjRef, ObjRef, HashSet<i64>, HashSet<i64>)>,
-    pub error: Option<CosError>,
+    pub error: Option<RedactError>,
 }
 
 pub(crate) struct Scope<'a> {
@@ -283,6 +299,19 @@ pub(crate) struct Scope<'a> {
     xobject_oc_cache: HashMap<ObjRef, bool>,
     /// Content removed from hidden layers (blocks and XObjects).
     pub layer_blocks: usize,
+    /// Apply: the text of the glyphs removed under the regions, one entry per run of adjacent
+    /// glyphs (#2448), so the document's metadata can be checked for it. Call [`Scope::flush`]
+    /// after processing to close the last run.
+    pub removed_text: Vec<String>,
+    /// Some removed text was not kept (too many runs, or a run too long): the metadata check
+    /// can't search for it and must fail closed.
+    pub removed_cut: bool,
+    /// Bytes of removed text this scope may still keep: what is left of the document's
+    /// [`MAX_REMOVED_BYTES`] (see [`Scope::with_removed_room`]).
+    pub removed_room: usize,
+    /// The run being collected, and where its last glyph ended (device space) with its height.
+    run: String,
+    run_end: Option<((f64, f64), f64)>,
     /// Collects the glyph runs removed under a region in apply mode (`None` = not collected).
     /// The redaction proof's snapshot is what sets it: it must know what applying is about to
     /// remove, by the interpreter's own judgement, without trusting anything else to it.
@@ -316,6 +345,11 @@ impl<'a> Scope<'a> {
             ocmd_cache: HashMap::new(),
             xobject_oc_cache: HashMap::new(),
             layer_blocks: 0,
+            removed_text: Vec::new(),
+            removed_cut: false,
+            removed_room: MAX_REMOVED_BYTES,
+            run: String::new(),
+            run_end: None,
             removed: None,
             shown: 0,
             fonts: HashMap::new(),
@@ -323,6 +357,55 @@ impl<'a> Scope<'a> {
             depth: 0,
             budget,
         }
+    }
+
+    /// What is left of the page's allowance once the content is walked, for the cleanups after it
+    /// that read the forms drawing through the page's resources ([`prune`]) to go on spending.
+    pub(crate) fn into_budget(self) -> DecodeBudget {
+        self.budget
+    }
+
+    /// Keep at most `room` bytes of removed text: what earlier pages left of the document's
+    /// [`MAX_REMOVED_BYTES`].
+    pub fn with_removed_room(mut self, room: usize) -> Self {
+        self.removed_room = room;
+        self
+    }
+
+    /// Close the run of removed text being collected.
+    pub fn flush(&mut self) {
+        self.run_end = None;
+        let run = std::mem::take(&mut self.run);
+        if !run.trim().is_empty() {
+            if self.removed_text.len() < MAX_RUNS && run.len() <= self.removed_room {
+                self.removed_room -= run.len();
+                self.removed_text.push(run);
+            } else {
+                self.removed_cut = true;
+            }
+        }
+    }
+
+    /// Note a removed glyph's text: `origin` and `end` are where it starts and ends in device
+    /// space, `height` its size there. A glyph that starts where the last one ended continues the
+    /// run, one a little further along the line is a new word of it, and anything else starts a
+    /// new run, so separate marks don't join their text.
+    fn removed(&mut self, text: &str, origin: (f64, f64), end: (f64, f64), height: f64) {
+        if let Some((last, h)) = self.run_end {
+            let gap = (origin.0 - last.0).hypot(origin.1 - last.1);
+            let h = h.max(height);
+            if !(gap.is_finite() && h.is_finite()) || gap > 1.5 * h {
+                self.flush();
+            } else if gap > 0.15 * h && !self.run.ends_with(char::is_whitespace) {
+                self.run.push(' ');
+            }
+        }
+        if self.run.len().saturating_add(text.len()) <= MAX_RUN_BYTES {
+            self.run.push_str(text);
+        } else {
+            self.removed_cut = true;
+        }
+        self.run_end = Some((end, height));
     }
 
     /// Sanitizing visits every form XObject (not only those under a region).
@@ -376,7 +459,9 @@ fn res_dict(doc: &Document, res: &Dict, key: &[u8]) -> Dict {
 /// predefined CMap name ending in `-V` (Identity-V and the like), or an embedded CMap stream
 /// that is vertical (ISO 32000-2 §9.7.5).
 fn is_vertical(doc: &Document, font: &Dict) -> bool {
-    if font.name(b"Subtype") != Some(b"Type0".as_slice()) {
+    // `/Subtype` may be written by reference (#6750).
+    let subtype = font.get(b"Subtype").map(|s| doc.resolve(s));
+    if subtype.as_deref().and_then(Object::as_name) != Some(b"Type0".as_slice()) {
         return false;
     }
     match font.get(b"Encoding").map(|e| doc.resolve(e)).as_deref() {
@@ -481,14 +566,14 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
         scale: 1.0,
         leading: 0.0,
         rise: 0.0,
-        fill_pattern: None,
-        stroke_pattern: None,
-        type3_inherits: false,
-        clip: UNCLIPPED,
         line_width: 1.0,
         miter_limit: 10.0,
         line_join: 0,
         line_cap: 0,
+        fill_pattern: None,
+        stroke_pattern: None,
+        type3_inherits: false,
+        clip: UNCLIPPED,
         glyph_box: None,
     };
     process_from(doc, scope, streams, resources, gs)
@@ -505,6 +590,7 @@ fn process_from(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<u8>], 
     let joined = Pieces::join(streams);
     let mut parsed = joined.parse();
     walk.out.ambiguous = parsed.ambiguous_images > 0;
+    walk.out.unparsed = parsed.skipped > 0;
     // A rewritten piece loses its comments, so keep where they began and ended: a comment that
     // ran on into the next piece still hides that piece's first line.
     let comment_edges = joined.comment_edges(&parsed);
@@ -530,11 +616,12 @@ fn process_from(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<u8>], 
         }
         if !walk.path.is_empty() {
             done.ops.append(&mut walk.path);
+            done.ops.append(&mut walk.pending);
         }
         processed.push((done.ops, done.changed));
     }
     if scope.mode == Mode::Apply {
-        clean_replacements(doc, resources, &original, &mut processed, scope.report);
+        clean_replacements(doc, resources, &original, &walk.clipped, &mut processed, scope.report);
     }
     walk.out.streams = processed.into_iter().zip(comment_edges).map(|((ops, changed), edges)| changed.then(|| piece_bytes(&ops, edges))).collect();
     walk.out
@@ -597,6 +684,13 @@ struct Walk {
     path: Vec<Op>,
     path_box: Option<[f64; 4]>,
     clip: bool,
+    /// Line-state operators (`w`, `M`, `j`, `J`, `d`, `gs`) met while a path is open: they apply to
+    /// the stroke that ends it, so the path stays whole for the hit test, and they are written
+    /// after it, kept even when the path goes.
+    pending: Vec<Op>,
+    /// Painting operators written again under a clip that cuts the regions out: unchanged as
+    /// operators, but what they paint is no longer all there.
+    clipped: HashSet<usize>,
     out: Output,
 }
 
@@ -615,6 +709,8 @@ impl Walk {
             path: Vec::new(),
             path_box: None,
             clip: false,
+            pending: Vec::new(),
+            clipped: HashSet::new(),
             out: Output::default(),
         }
     }
@@ -630,9 +726,15 @@ impl Walk {
             self.paint_path(scope, op, piece);
             return;
         }
+        if !self.path.is_empty() && matches!(o, b"w" | b"M" | b"j" | b"J" | b"d" | b"gs") {
+            self.graphics_state(doc, scope, &op);
+            self.pending.push(op);
+            return;
+        }
         if !self.path.is_empty() {
             // A path not ended by a painting operator: pass it through.
             piece.ops.append(&mut self.path);
+            piece.ops.append(&mut self.pending);
             self.path_box = None;
             self.clip = false;
         }
@@ -647,7 +749,7 @@ impl Walk {
             }
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show_text(scope, op, piece),
             b"BI" => Self::inline_image(&self.gs, scope, &mut self.out, op, piece),
-            b"sh" => Self::shading(&self.gs, scope, &mut self.out, op, piece),
+            b"sh" if scope.mode == Mode::Apply => Self::shading(&self.gs, scope, &mut self.clipped, op, piece),
             b"Do" => self.draw_xobject(doc, scope, resources, op, piece),
             // `/Name scn` selects a pattern as the fill colour; numbers select a plain colour
             // and clear it. `cs` with a space other than /Pattern clears it too.
@@ -665,7 +767,12 @@ impl Walk {
                 Some(op)
             }
             b"cs" | b"CS" => {
-                if op.name(0) != Some(b"Pattern") {
+                // A Pattern space is told by the name `/Pattern` alone: one named through the
+                // resources' `/ColorSpace` clears the pattern, which the app's renderer keeps and
+                // Poppler doesn't (`cs` resets the colour, ISO 32000-2 §8.6.8). Looking the name up
+                // at each `cs` wants a cache for the page: a `/ColorSpace` too large for the
+                // document to keep is parsed again at each read.
+                if op.last_name() != Some(b"Pattern") {
                     if o == b"cs" {
                         self.gs.fill_pattern = None;
                     } else {
@@ -692,8 +799,12 @@ impl Walk {
         let o = op.op.as_slice();
         let pts: Vec<(f64, f64)> = match o {
             b"re" => op.nums::<4>().map(|[x, y, w, h]| vec![(x, y), (x + w, y), (x, y + h), (x + w, y + h)]).unwrap_or_default(),
-            b"h" | b"W" | b"W*" => Vec::new(),
-            _ => op.operands.iter().filter_map(Object::as_f64).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
+            // Each takes its points from the end, as the renderer reads them: a surplus before
+            // them is ignored, not read as a point.
+            b"m" | b"l" => op.nums::<2>().map(|[x, y]| vec![(x, y)]).unwrap_or_default(),
+            b"c" => op.nums::<6>().map(|[x1, y1, x2, y2, x3, y3]| vec![(x1, y1), (x2, y2), (x3, y3)]).unwrap_or_default(),
+            b"v" | b"y" => op.nums::<4>().map(|[x1, y1, x2, y2]| vec![(x1, y1), (x2, y2)]).unwrap_or_default(),
+            _ => Vec::new(),
         };
         for (x, y) in pts {
             let (u, v) = self.gs.ctm.apply(x, y);
@@ -728,9 +839,13 @@ impl Walk {
     /// A painting operator ends the path; one under a region is removed (or kept as a clip).
     fn paint_path(&mut self, scope: &mut Scope<'_>, op: Op, piece: &mut Piece) {
         let strokes = matches!(op.op.as_slice(), b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
-        let bbox = self.path_box.take().map(|b| if strokes { self.stroke_box(b) } else { b });
+        // A `W`/`W*` makes the path as constructed the clip; the stroke expansion only describes
+        // what the painting itself covers.
+        let path_box = self.path_box.take();
+        let bbox = path_box.map(|b| if strokes { self.stroke_box(b) } else { b });
         let body = std::mem::take(&mut self.path);
         let clips = std::mem::replace(&mut self.clip, false);
+        let pending = std::mem::take(&mut self.pending);
         let hit = scope.mode == Mode::Apply && op.op.as_slice() != b"n" && bbox.is_some_and(|b| scope.hits(b));
         if !hit {
             // The paint survives, so the pattern it draws with is still in use. `n` paints
@@ -744,23 +859,30 @@ impl Walk {
                 self.gs.clip = intersect(self.gs.clip, b);
             }
             piece.ops.extend(body);
+            piece.ops.extend(pending);
             piece.ops.push(op);
             return;
         }
         let b = bbox.unwrap_or_default();
         piece.changed = true;
         scope.report.paths_removed += 1;
-        if scope.covered(b) && clips {
-            // Keep the clipping, drop the painting.
-            self.gs.clip = intersect(self.gs.clip, b);
-            piece.ops.extend(body);
-            piece.ops.push(Op::new("n", vec![]));
+        if scope.covered(path_box.unwrap_or(b)) && clips {
+            // Everything this clip lets through is under a mark, so an empty clip hides the same
+            // content. The original outline is confidential and must not stay in the stream.
+            piece.ops.extend(pending);
+            for o in ["re", "W", "n"] {
+                let operands = if o == "re" { vec![num(0.0); 4] } else { vec![] };
+                piece.ops.push(Op::new(o, operands));
+            }
+        } else {
+            piece.ops.extend(pending);
         }
         // Partial vector redaction must not retain underlying drawing commands
         // behind clipping (F-008). Refuse partial clip retention and remove the path.
     }
 
     fn graphics_state(&mut self, doc: &Document, scope: &mut Scope<'_>, op: &Op) {
+        let last = op.nums::<1>().map(|[v]| v);
         match op.op.as_slice() {
             b"q" => self.stack.push((self.gs.clone(), self.tm, self.tlm)),
             b"Q" => {
@@ -774,17 +896,18 @@ impl Walk {
                 }
             }
             b"Tf" => self.select_font(doc, scope, op),
-            b"w" => self.gs.line_width = op.num(0).unwrap_or(self.gs.line_width),
-            b"M" => self.gs.miter_limit = op.num(0).unwrap_or(self.gs.miter_limit),
-            b"j" => self.gs.line_join = op.num(0).map_or(self.gs.line_join, |j| j as i64),
-            b"J" => self.gs.line_cap = op.num(0).map_or(self.gs.line_cap, |j| j as i64),
+            // The operand before the operator, as the renderer reads it: `1 12 w` is a width of 12.
+            b"w" => self.gs.line_width = last.unwrap_or(self.gs.line_width),
+            b"M" => self.gs.miter_limit = last.unwrap_or(self.gs.miter_limit),
+            b"j" => self.gs.line_join = last.map_or(self.gs.line_join, |j| j as i64),
+            b"J" => self.gs.line_cap = last.map_or(self.gs.line_cap, |j| j as i64),
             _ => {
                 if let Some((font, vertical, size, glyph_box)) =
-                    op.name(0).and_then(|n| extgstate_font(doc, scope, &self.ext_gstates, n, &self.fallback))
+                    op.last_name().and_then(|n| extgstate_font(doc, scope, &self.ext_gstates, n, &self.fallback))
                 {
                     (self.gs.font, self.gs.vertical, self.gs.size, self.gs.glyph_box) = (font, vertical, size, glyph_box);
                     // As for `Tf`: a Type 3 font without /Resources paints through this scope's.
-                    self.gs.type3_inherits = op.name(0).is_some_and(|n| extgstate_type3_inherits(doc, &self.ext_gstates, n));
+                    self.gs.type3_inherits = op.last_name().is_some_and(|n| extgstate_type3_inherits(doc, &self.ext_gstates, n));
                 }
                 if let Some(state) = op.name(0).and_then(|n| self.ext_gstates.get(n)).and_then(|s| doc.resolve(s).as_dict().cloned()) {
                     let num = |key: &[u8]| state.get(key).and_then(|v| doc.resolve(v).as_f64());
@@ -897,6 +1020,14 @@ impl Walk {
         {
             self.out.vertical = true;
         }
+        if self.gs.font.codespaces_dropped
+            && scope.mode == Mode::Apply
+            && scope.hidden_text.is_none()
+            && !scope.rects.is_empty()
+            && items.iter().any(|o| matches!(o, Object::String(s) if !s.bytes.is_empty()))
+        {
+            self.out.dropped_codes = true;
+        }
         let (new_items, removed) = show(scope, &self.gs, &mut self.tm, &items);
         if removed == 0 {
             return Some(op);
@@ -936,19 +1067,16 @@ impl Walk {
         None
     }
 
-    /// A shading fills the current clip: one whose clip can reach a region is removed (or
-    /// counted, when verifying). Clipping the regions out of it would keep the shading's data,
-    /// and what it drew under the mark, in the file.
-    fn shading(gs: &Gs, scope: &mut Scope<'_>, out: &mut Output, op: Op, piece: &mut Piece) -> Option<Op> {
-        if !scope.hits(gs.clip) {
-            return Some(op);
-        }
-        if scope.mode == Mode::Verify {
-            out.residue += 1;
-            return Some(op);
-        }
-        scope.report.shadings_removed += 1;
+    /// A shading fills the current clip: the regions are clipped out. Removing hidden content has
+    /// no regions, so the shading and its name stay as they are.
+    fn shading(gs: &Gs, scope: &Scope<'_>, clipped: &mut HashSet<usize>, op: Op, piece: &mut Piece) -> Option<Op> {
+        let Some(c) = clip_out(scope.rects, &gs.ctm, [-1e6, -1e6, 1e6, 1e6]).filter(|c| !c.is_empty()) else { return Some(op) };
         piece.changed = true;
+        clipped.insert(op.span.start);
+        piece.ops.push(Op::new("q", vec![]));
+        piece.ops.extend(c);
+        piece.ops.push(op);
+        piece.ops.push(Op::new("Q", vec![]));
         None
     }
 
@@ -963,7 +1091,16 @@ impl Walk {
     }
 }
 
-fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], processed: &mut [(Vec<Op>, bool)], report: &mut Report) {
+/// Strip `/ActualText` (and `/Alt`, `/E`, `/T`) from the marked content around anything redaction
+/// removed, changed or `clipped`: the words they name may be among what is gone.
+fn clean_replacements(
+    doc: &Document,
+    resources: &Dict,
+    original: &[Op],
+    clipped: &HashSet<usize>,
+    processed: &mut [(Vec<Op>, bool)],
+    report: &mut Report,
+) {
     let originals: HashMap<usize, &Op> = original.iter().map(|op| (op.span.start, op)).collect();
     let unchanged: HashSet<usize> =
         processed.iter().flat_map(|(ops, _)| ops).filter(|op| originals.get(&op.span.start) == Some(op)).map(|op| op.span.start).collect();
@@ -984,7 +1121,7 @@ fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], process
         match op.op.as_slice() {
             b"BDC" | b"BMC" => stack.push((op.span.start, false)),
             b"EMC" => close(&mut stack, &mut affected),
-            _ if !unchanged.contains(&op.span.start) => {
+            _ if !unchanged.contains(&op.span.start) || clipped.contains(&op.span.start) => {
                 if let Some(top) = stack.last_mut() {
                     top.1 = true;
                 }
@@ -1002,7 +1139,8 @@ fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], process
             if !op.is("BDC") || !affected.contains(&op.span.start) {
                 continue;
             }
-            let property = match op.operands.get(1) {
+            // The property list is the last operand, as the renderer reads it.
+            let property = match op.back(0) {
                 Some(Object::Name(name)) => properties.get(name).map(|p| doc.resolve(p)),
                 Some(p) => Some(doc.resolve(p)),
                 None => None,
@@ -1012,7 +1150,7 @@ fn clean_replacements(doc: &Document, resources: &Dict, original: &[Op], process
                 for key in [&b"ActualText"[..], b"Alt", b"E", b"T"] {
                     stripped |= dict.remove(key).is_some();
                 }
-                if stripped && let Some(property) = op.operands.get_mut(1) {
+                if stripped && let Some(property) = op.operands.last_mut() {
                     *property = Object::Dict(dict);
                     *changed = true;
                     report.replacement_text += 1;
@@ -1076,6 +1214,26 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
                             !rects.is_empty() || !scope.glyph_rects(metrics, origin).is_empty()
                         }
                     };
+                    if scope.mode == Mode::Apply && scope.hidden_text.is_none() {
+                        if hit {
+                            // The glyph ends after its character and word spacing, in `trm`'s
+                            // units (the size is in `trm`), so letter-spaced text stays one word.
+                            let spaced = if size != 0.0 { w0 + spacing / size } else { w0 };
+                            let end = trm.apply(spaced, 0.0);
+                            let top = trm.apply(0.0, 1.0);
+                            let height = (top.0 - origin.0).hypot(top.1 - origin.1);
+                            let text = f.text_of(code);
+                            // A glyph whose text isn't known could stand for anything in the
+                            // metadata, so the metadata check can't rely on the text it has
+                            // (review on #2539): it fails closed, as for text it couldn't keep.
+                            if text.is_none() {
+                                scope.removed_cut = true;
+                            }
+                            scope.removed(text.as_deref().unwrap_or(""), origin, end, height);
+                        } else {
+                            scope.flush();
+                        }
+                    }
                     glyphs.push(Glyph { bytes: pos..pos + len, advance, hit, rects });
                     *tm = Matrix::translate(advance * gs.scale, 0.0).then(tm);
                     pos += len;
@@ -1138,6 +1296,57 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
     (out, removed)
 }
 
+/// The content of form `s` (named `name`, object `r`) for [`xobject`], or what `xobject` returns
+/// for a form it can't read: Apply refuses the page once the page's budget is spent and drops a
+/// form that won't decode; the scans count a form past the budget, and the hidden-information
+/// scans one that won't decode as well.
+fn form_data(doc: &Document, scope: &mut Scope<'_>, s: &Stream, name: &[u8], r: ObjRef, out: &mut Output) -> Result<Vec<u8>, Option<Option<Op>>> {
+    // Strict, like page content: a Form read only in part counts as undecodable. With its
+    // `/DecodeParms` given by reference too, as the cleanups after the walk read it: read
+    // without them, it looks empty and is left as it was, drawing whatever lies under a mark.
+    let refused = scope.budget.refused();
+    let entered = scope.budget.enter_form();
+    let data = if entered {
+        scope.budget.decode_strict(doc, s)
+    } else {
+        Err(CosError::Filter(format!("the page draws more than {MAX_PAGE_FORMS} form XObjects")))
+    };
+    match data {
+        Ok(d) => Ok(d),
+        // Past the page's budget nothing more is read: apply refuses the page, and
+        // verification counts the form as content that may remain.
+        Err(e) if scope.budget.exhausted() => {
+            if scope.mode == Mode::Apply {
+                // The budget spent says nothing of this form: it went past what the page
+                // may read only where it was refused for that; one that doesn't decode
+                // says why.
+                let past = !entered || scope.budget.refused() > refused;
+                out.error = Some(if past { RedactError::past_allowance(e) } else { e.into() });
+            } else if scope.everywhere() {
+                scope.layer_blocks += 1;
+            } else {
+                out.residue += 1;
+            }
+            Err(None)
+        }
+        Err(_) if scope.mode == Mode::Apply => {
+            scope.report.forms_removed += 1;
+            scope.removed_cut = true;
+            out.replaced.push(name.to_vec());
+            out.doomed.push(r);
+            Err(Some(None))
+        }
+        Err(_) => {
+            // Apply drops an undecodable Form while sanitizing. Count it during Verify
+            // so a zero-count preflight cannot leave its potentially hidden bytes behind.
+            if scope.everywhere() {
+                scope.layer_blocks += 1;
+            }
+            Err(None)
+        }
+    }
+}
+
 /// `Do`: `None` = leave the operator alone; `Some(None)` = drop it; `Some(Some(op))` = replace it.
 fn xobject(
     doc: &mut Document,
@@ -1152,7 +1361,10 @@ fn xobject(
     let r = xobjects.get(&name)?.as_ref()?;
     let obj = doc.get(r);
     let Object::Stream(s) = &*obj else { return None };
-    match s.dict.name(b"Subtype") {
+    // `/Subtype` may be written by reference, and the renderer follows it: an image named that way
+    // is still drawn, so it must still be redacted (#6750).
+    let subtype = s.dict.get(b"Subtype").map(|t| doc.resolve(t));
+    match subtype.as_deref().and_then(Object::as_name) {
         _ if s.dict.get(b"OC").is_some_and(|oc| scope.xobject_layer_hidden(doc, r, oc)) => {
             // Verify mode must count hidden XObjects too: scan uses that count to decide
             // whether the HiddenLayers pass is necessary.
@@ -1196,7 +1408,30 @@ fn xobject(
             }
         }
         Some(b"Form") => {
-            let m = s.dict.get(b"Matrix").and_then(|m| Matrix::from_operands(doc.resolve(m).as_array()?)).unwrap_or_default();
+            // Read as the proof reads it, entries by reference included: read as the identity, a
+            // form moved onto a mark would be tested against the wrong place and never walked.
+            let m = match crate::verify::matrix_of(doc, &s.dict) {
+                Ok(m) => m,
+                // Not six numbers given directly or through one reference. Removing hidden layers alone never asks where content lands, so
+                // the form is walked as it stands.
+                Err(()) if scope.everywhere() && scope.hidden_text.is_none() => Matrix::IDENTITY,
+                // Otherwise where the form draws, and so whether it reaches a mark or leaves the
+                // page, can't be told. Apply refuses the page, and the scans count it, as
+                // `form_data` does for a form past the page's budget.
+                Err(()) => {
+                    if scope.mode == Mode::Apply {
+                        out.error = Some(RedactError::Refused(
+                            "a form XObject's /Matrix isn't six numbers given directly or through one reference, so where it draws can't be told"
+                                .into(),
+                        ));
+                    } else if scope.everywhere() {
+                        scope.layer_blocks += 1;
+                    } else {
+                        out.residue += 1;
+                    }
+                    return None;
+                }
+            };
             let fctm = m.then(&gs.ctm);
             let bbox = s.dict.get(b"BBox").and_then(|b| {
                 let v: Vec<f64> = doc.resolve(b).as_array()?.iter().filter_map(Object::as_f64).collect();
@@ -1209,8 +1444,8 @@ fn xobject(
                 return None;
             }
             // Too deep: this form cannot be read, so it goes (Apply) or the page is left alone
-            // (Verify), as a form that will not decode does. The page's decode budget below is what
-            // keeps a fan-out or a cycle from costing 2^50 walks.
+            // (Verify), as a form that will not decode does. The page's decode budget, which
+            // `form_data` reads within, is what keeps a fan-out or a cycle from costing 2^50 walks.
             if scope.depth >= MAX_DEPTH {
                 if scope.mode == Mode::Verify {
                     // Sanitization removes a Form it cannot enter, so the verification scan
@@ -1222,45 +1457,15 @@ fn xobject(
                 }
                 scope.report.forms_removed += 1;
                 scope.layer_blocks += 1;
+                // Its text was never read, so the metadata check can't know what went with it.
+                scope.removed_cut = true;
                 out.replaced.push(name);
                 out.doomed.push(r);
                 return Some(None);
             }
-            // Strict, like page content: a Form read only in part counts as undecodable.
-            let data = if scope.budget.enter_form() {
-                scope.budget.decode_strict(s)
-            } else {
-                Err(CosError::Filter(format!("the page draws more than {MAX_PAGE_FORMS} form XObjects")))
-            };
-            let data = match data {
+            let data = match form_data(doc, scope, s, &name, r, out) {
                 Ok(d) => d,
-                // Past the page's budget nothing more is read: apply refuses the page, and
-                // verification counts the form as content that may remain.
-                Err(e) if scope.budget.exhausted() => {
-                    if scope.mode == Mode::Apply {
-                        out.error = Some(e);
-                    } else if scope.everywhere() {
-                        scope.layer_blocks += 1;
-                    } else {
-                        out.residue += 1;
-                    }
-                    return None;
-                }
-                Err(_) if scope.mode == Mode::Apply => {
-                    scope.report.forms_removed += 1;
-                    scope.layer_blocks += 1;
-                    out.replaced.push(name);
-                    out.doomed.push(r);
-                    return Some(None);
-                }
-                Err(_) => {
-                    // Apply drops an undecodable Form while sanitizing. Count it during Verify
-                    // so a zero-count preflight cannot leave its potentially hidden bytes behind.
-                    if scope.everywhere() {
-                        scope.layer_blocks += 1;
-                    }
-                    return None;
-                }
+                Err(leave_or_drop) => return leave_or_drop,
             };
             let own = s.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned());
             let res = own.clone().unwrap_or_else(|| resources.clone());
@@ -1272,7 +1477,9 @@ fn xobject(
             scope.fonts = saved_fonts;
             out.residue += inner.residue;
             out.vertical |= inner.vertical;
+            out.dropped_codes |= inner.dropped_codes;
             out.ambiguous |= inner.ambiguous;
+            out.unparsed |= inner.unparsed;
             out.doomed.extend_from_slice(&inner.doomed);
             out.retired_properties.extend(inner.retired_properties);
             // A Type 3 glyph without resources shown inside the form may paint with the page's
@@ -1304,11 +1511,11 @@ fn xobject(
             let mut cleaned_res = res.clone();
             // Install rewritten nested forms before finding live property names: a new form may
             // still inherit its caller's resources, and its new Do name must resolve here.
-            if !inner.xobjects.is_empty() || !inner.replaced.is_empty() {
+            // `prune_form_resources` below then drops the XObjects this form no longer draws, the
+            // ones it replaced among them, keeping those a form drawing through these resources
+            // still draws.
+            if !inner.xobjects.is_empty() {
                 let mut xo = res_dict(doc, &cleaned_res, b"XObject");
-                if let Some(data) = &new_data {
-                    prune(&mut xo, &inner.replaced, std::slice::from_ref(data));
-                }
                 for (name, reference) in &inner.xobjects {
                     xo.set(name.clone(), Object::Ref(*reference));
                 }
@@ -1316,18 +1523,20 @@ fn xobject(
             }
             if let Some(data) = &new_data {
                 let content = std::slice::from_ref(data);
-                match prune_properties(doc, &mut cleaned_res, content) {
+                match prune_properties(doc, &mut scope.budget, &mut cleaned_res, content) {
                     Ok(retired) => out.retired_properties.extend(retired),
                     Err(error) => {
                         out.error = Some(error);
                         return None;
                     }
                 }
-                if let Err(error) = prune_form_resources(doc, &mut cleaned_res, content) {
+                if let Err(error) = prune_form_resources(doc, &mut scope.budget, &mut cleaned_res, content) {
                     out.error = Some(error);
                     return None;
                 }
-                if let Err(error) = crate::type3::prune_type3_from_resources(doc, &mut cleaned_res, content) {
+                // No page: annotation appearances draw through a page's resources, never through a
+                // form's. The form's own soft masks are still counted.
+                if let Err(error) = crate::type3::prune_type3_from_resources(doc, &mut scope.budget, &mut cleaned_res, content, None) {
                     out.error = Some(error);
                     return None;
                 }
@@ -1350,7 +1559,33 @@ fn xobject(
             scope.report.forms_rewritten += 1;
             Some(Some(Op::new("Do", vec![Object::Name(n)])))
         }
-        _ => None,
+        // No `/Subtype`, or one the redactor does not read: what it draws is unknown, so a
+        // placement under a mark fails closed. Apply removes it, as it does a form it cannot read,
+        // and verification counts it as what may remain. Its place is the unit square an image
+        // fills or, when it has a `/BBox`, the box a form would draw in: either one under a mark
+        // counts. Both are read as the proof reads a form's, entries by reference included; a
+        // `/Matrix` or `/BBox` that is present but malformed leaves its place unknown, so it counts
+        // as under a mark rather than as outside every one.
+        _ => {
+            let unit = gs.ctm.bbox([0.0, 0.0, 1.0, 1.0]);
+            let framed = match (crate::verify::matrix_of(doc, &s.dict), crate::verify::bbox_of(doc, &s.dict)) {
+                (Ok(m), Ok(bbox)) => bbox.is_some_and(|b| scope.hits(m.then(&gs.ctm).bbox(b))),
+                _ => true,
+            };
+            if !scope.hits(unit) && !framed {
+                return None;
+            }
+            if scope.mode == Mode::Verify {
+                out.residue += 1;
+                return None;
+            }
+            scope.report.forms_removed += 1;
+            // Any text it held was never read, so the metadata check can't know what went with it.
+            scope.removed_cut = true;
+            out.replaced.push(name);
+            out.doomed.push(r);
+            Some(None)
+        }
     }
 }
 

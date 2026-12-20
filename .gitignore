@@ -9,6 +9,8 @@ plan/
 /assets/models
 # A craft-fonts checkout used as the optional CRAFT_FONTS_DIR build input (CI and releases put it here).
 /craft-fonts
+# A craft-i18n checkout used as the optional CRAFT_I18N_DIR build input (CI and releases put it here).
+/craft-i18n
 # Build outputs anywhere, including the vendored crates' standalone test runs.
 target/
 .claude/

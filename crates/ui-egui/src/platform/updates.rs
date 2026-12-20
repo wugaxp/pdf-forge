@@ -15,18 +15,11 @@
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use egui::{Align, Layout};
-
-#[cfg(not(target_arch = "wasm32"))]
 use craft_update::Http;
 #[cfg(not(target_arch = "wasm32"))]
 pub use craft_update::Release;
-#[cfg(not(target_arch = "wasm32"))]
-use craft_update::updater::CheckSource;
 
 use crate::PdfCraftApp;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{theme, widgets};
 
 /// Where every PDF Forge release is listed.
 pub const RELEASES_PAGE: &str = "https://github.com/wugaxp/pdf-forge/releases";
@@ -34,7 +27,7 @@ pub const RELEASES_PAGE: &str = "https://github.com/wugaxp/pdf-forge/releases";
 /// Asks for the latest release (blocking; it runs on its own thread), as craft_update's
 /// `check_for_update` answers it: `Ok(None)` when there is nothing newer.
 #[cfg(not(target_arch = "wasm32"))]
-pub type UpdateSource = CheckSource;
+pub type UpdateSource = Arc<dyn Fn() -> Result<Option<Release>, String> + Send + Sync>;
 
 /// Where a check is.
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,7 +72,7 @@ impl Default for Updates {
 fn github() -> UpdateSource {
     Arc::new(|| {
         let http = Http::new(&format!("{}/Update", crate::UPDATE_APP.name)).map_err(|e| format!("could not initialize HTTP: {e}"))?;
-        craft_update::check_for_update(&crate::UPDATE_APP, &http, env!("CARGO_PKG_VERSION"))
+        craft_update::check_for_update(&crate::UPDATE_APP, &http, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())
     })
 }
 
@@ -159,16 +152,12 @@ pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
         if !app.updates.open {
             return;
         }
-        let t = theme::Tokens::get(ctx);
         let current = env!("CARGO_PKG_VERSION");
         let mut close = false;
         let mut download: Option<String> = None;
-        let modal = widgets::show_modal(ctx, "updates", |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("updates")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.horizontal(|ui| {
-                ui.add(crate::icons::image("cloud", 22.0, t.accent));
-                ui.label(egui::RichText::new(tl!("Check for updates")).font(theme::semibold(16.0)));
-            });
+            ui.label(egui::RichText::new(tl!("Check for updates")).strong().size(16.0));
             ui.add_space(8.0);
             match &app.updates.check {
                 Check::Idle => {
@@ -182,44 +171,34 @@ pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
                 }
                 Check::Done(Ok(Some(r))) if is_newer(&r.tag, current) => {
                     let version = r.tag.trim_start_matches(['v', 'V']);
-                    ui.label(egui::RichText::new(crate::i18n::fmt(tl!("PDF Forge {v} is available."), &[("v", version)])).strong());
-                    ui.label(
-                        egui::RichText::new(crate::i18n::fmt(
-                            tl!("You have version {c}. Download the new version from its release page."),
-                            &[("c", current)],
-                        ))
-                        .color(t.text_muted),
-                    );
+                    ui.label(egui::RichText::new(crate::i18n::fmt(&crate::i18n::t_brand("PDF Forge {v} is available."), &[("v", version)])).strong());
+                    ui.label(egui::RichText::new(crate::i18n::fmt(
+                        tl!("You have version {c}. Download the new version from its release page."),
+                        &[("c", current)],
+                    )));
                     download = Some(r.html_url.clone());
                 }
                 Check::Done(Ok(_)) => {
-                    ui.label(crate::i18n::fmt(tl!("PDF Forge {c} is up to date."), &[("c", current)]));
+                    ui.label(crate::i18n::fmt(&crate::i18n::t_brand("PDF Forge {c} is up to date."), &[("c", current)]));
                 }
                 Check::Done(Err(e)) => {
                     ui.label(crate::i18n::fmt(tl!("Couldn't check for updates: {e}"), &[("e", e.as_str())]));
-                    ui.label(
-                        egui::RichText::new(crate::i18n::fmt(
-                            tl!("You have version {c}. All releases are listed at {page}."),
-                            &[("c", current), ("page", RELEASES_PAGE)],
-                        ))
-                        .color(t.text_muted),
-                    );
+                    ui.label(crate::i18n::fmt(
+                        tl!("You have version {c}. All releases are listed at {page}."),
+                        &[("c", current), ("page", RELEASES_PAGE)],
+                    ));
                 }
             }
             ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(tl!("Asks GitHub for the latest release. Nothing is downloaded or installed automatically."))
-                    .color(t.text_muted)
-                    .small(),
-            );
+            ui.label(egui::RichText::new(tl!("Asks GitHub for the latest release. Nothing is downloaded or installed automatically.")).small());
             ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(url) = download.take() {
-                    let get = widgets::pill_button(ui, tl!("Download"), true).clicked();
-                    let later = widgets::pill_button(ui, tl!("Later"), false).clicked();
+                    let get = ui.button(tl!("Download")).clicked();
+                    let later = ui.button(tl!("Later")).clicked();
                     close = get || later;
                     download = get.then_some(url);
-                } else if widgets::pill_button(ui, tl!("Close"), true).clicked() {
+                } else if ui.button(tl!("Close")).clicked() {
                     close = true;
                 }
             });

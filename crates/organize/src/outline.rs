@@ -317,7 +317,9 @@ fn view_of_explicit(doc: &Document, dest: &[Object]) -> Option<(Vec<u8>, Vec<Opt
 }
 
 /// The explicit destination an item goes to: its `/Dest` when that names a page here, else the
-/// destination of its GoTo action `/A`.
+/// destination of its GoTo action `/A` (or of an action without a type). Another action's `/D` is
+/// not a place here: a remote go-to's names a page or destination of the other file (ISO 32000-2
+/// §12.6.4.3).
 fn item_dest(doc: &Document, targets: &mut Targets, d: &Dict) -> Option<Vec<Object>> {
     if let Some(dest) = d.get(b"Dest").and_then(|dest| explicit_dest(doc, targets, dest, 0))
         && page_of_explicit(targets, &dest).is_some()
@@ -325,8 +327,8 @@ fn item_dest(doc: &Document, targets: &mut Targets, d: &Dict) -> Option<Vec<Obje
         return Some(dest);
     }
     let action = doc.resolve(d.get(b"A")?);
-    let dest = action.as_dict()?.get(b"D")?;
-    explicit_dest(doc, targets, dest, 0)
+    let action = action.as_dict().filter(|a| a.get(b"S").is_none_or(|s| doc.resolve(s).as_name() == Some(b"GoTo")))?;
+    explicit_dest(doc, targets, action.get(b"D")?, 0)
 }
 
 /// Longest bookmark title listed, in characters: one long string named as the title of many
@@ -607,8 +609,12 @@ pub struct OutlineEntry {
     pub page: usize,
     /// The structure element it stands for (`/SE`).
     pub element: Option<ObjRef>,
-    /// Where on the page it goes: this height (user space) at the top of the window, at the
-    /// reader's zoom. `None` goes to the page, keeping the reader's position.
+    /// Where on the page it goes: this x (user space) at the left of the window, at the reader's
+    /// zoom. `None` keeps the reader's horizontal position.
+    pub left: Option<f64>,
+    /// This height (user space) at the top of the window. `None` keeps the reader's vertical
+    /// position. A bookmark to the top of what is displayed on a page turned a quarter gives
+    /// `left`, not `top`.
     pub top: Option<f64>,
 }
 
@@ -633,7 +639,7 @@ pub fn add_bookmark_tree(doc: &mut Document, parent_title: &str, entries: &[Outl
     for (e, page) in entries.iter().zip(targets) {
         let mut d = Dict::new();
         d.set(b"Title".to_vec(), Object::String(PdfString::text(&e.title)));
-        d.set(b"Dest".to_vec(), go_to_at(page, None, e.top));
+        d.set(b"Dest".to_vec(), go_to_at(page, e.left, e.top));
         if let Some(se) = e.element {
             d.set(b"SE".to_vec(), Object::Ref(se));
         }
@@ -723,6 +729,8 @@ pub fn move_bookmark(doc: &mut Document, from: &[usize], to_parent: &[usize], in
         return Err(OutlineError::IntoItself);
     }
     let (r, old_parent) = resolve_path(doc, from)?;
+    // Validate the target before touching the old parent, so an error leaves the outline intact.
+    let parent = container(doc, to_parent)?;
     let mut old = children_of(doc, old_parent, &mut HashSet::from([old_parent]));
     old.retain(|k| *k != r);
     relink(doc, old_parent, &old)?;
@@ -732,7 +740,6 @@ pub fn move_bookmark(doc: &mut Document, from: &[usize], to_parent: &[usize], in
     if to_parent.len() > depth && to_parent[..depth] == from[..depth] && to_parent[depth] > from[depth] {
         to_parent[depth] -= 1;
     }
-    let parent = container(doc, &to_parent)?;
     let mut kids = children_of(doc, parent, &mut HashSet::from([parent]));
     let at = index.min(kids.len());
     kids.insert(at, r);

@@ -5,10 +5,13 @@
 //! four corners form an axis-aligned rectangle in user space is the same shape and counts too
 //! (#1510). A fill paints every subpath of its path, so each rectangular subpath counts, with
 //! the holes the even-odd rule or opposite windings cut out of overlapping ones; other subpaths
-//! in the same path are not read and cut no holes. Operands are taken from the end of the
-//! operand list, as the renderer takes them. Graphics state tracked here is deliberately small:
-//! the CTM stack (`q`/`Q`/`cm`), the non-stroking color (`g`/`rg`/`k`) and the non-stroking alpha from ExtGState (`gs` reading
-//! `/ca`). Form XObjects are followed read-only with a depth cap. Anything fancier (other filled paths, shadings, patterns) is
+//! in the same path are not read and cut no holes. A single `m`/`l` segment along an axis,
+//! stroked (`S`) wide enough to blot the text out ("marker" style), counts as the rectangle the
+//! stroke paints (#2385). Operands are taken from the end of the operand list, as the renderer
+//! takes them. Graphics state tracked here is deliberately small: the CTM stack (`q`/`Q`/`cm`),
+//! the colors (`g`/`rg`/`k` and `G`/`RG`/`K`), the line width (`w`) and what ExtGState sets of
+//! them (`gs` reading `/ca`, `/CA` and `/LW`). Form XObjects are followed read-only with a depth
+//! cap. Anything fancier (other filled paths, slanted or bent strokes, shadings, patterns) is
 //! out of scope and documented as such.
 //!
 //! Paint order: a page's content streams are one stream in pieces (ISO 32000-2 §7.8.2), so they
@@ -30,12 +33,12 @@ const MAX_DEPTH: usize = 32;
 /// Hitting it fails the audit: a truncated walk must never report "clean".
 const MAX_OPS: usize = 2_000_000;
 
-/// One opaque filled rectangle, in page user space.
+/// One opaque filled rectangle (or a stroke that paints one), in page user space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilledRect {
     /// `[x0, y0, x1, y1]`, normalized so `x0 <= x1` and `y0 <= y1`.
     pub rect: [f64; 4],
-    /// The fill color as sRGB-ish `[r, g, b]` (CMYK is converted approximately).
+    /// The paint color as sRGB-ish `[r, g, b]` (CMYK is converted approximately).
     pub rgb: [f64; 3],
     /// Paint position: `(content-stream index, operator index in the joined stream)`.
     /// Rectangles inside a form XObject carry the `Do` operator's position.
@@ -47,6 +50,12 @@ struct Gs {
     ctm: Matrix,
     fill: [f64; 3],
     alpha: f64,
+    stroke: [f64; 3],
+    stroke_alpha: f64,
+    /// Line width, in the space the path is drawn in.
+    width: f64,
+    /// Line cap (`J`, `/LC`): 0 butt, 1 round, 2 projecting square.
+    cap: i64,
 }
 
 /// Most subpaths in one path whose painted region is worked out exactly when the fill rule can
@@ -91,6 +100,36 @@ impl Path {
     fn finish(mut self) -> Vec<([f64; 4], i8)> {
         self.close_lines();
         if self.unreadable { Vec::new() } else { self.rects }
+    }
+
+    /// The rectangle a stroke of this path paints, if the path is one segment along an axis: the
+    /// segment widened by half the line width each side, and lengthened by as much at each end
+    /// under a round or projecting square cap (a round cap is counted by its box). Both are
+    /// measured after the CTM: the pen is a disc of the line width in the space the path is
+    /// drawn in, and its extent along a page direction is that direction's length under the
+    /// transposed matrix, so a non-uniform scale widens only the strokes it stretches across.
+    fn stroked_rect(&self, gs: &Gs) -> Option<[f64; 4]> {
+        const EPS: f64 = 1e-6;
+        let (pts, _) = self.lines.as_ref()?;
+        let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;
+        let [m0, m1, m2, m3, ..] = gs.ctm.0;
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy);
+        let half = gs.width * (m3 * dx - m2 * dy).hypot(m0 * dy - m1 * dx) / len / 2.0;
+        if half.is_nan() || half <= EPS {
+            return None;
+        }
+        let cap = if gs.cap == 0 { 0.0 } else { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 };
+        if cap.is_nan() {
+            return None;
+        }
+        if (a[1] - b[1]).abs() <= EPS && (a[0] - b[0]).abs() > EPS {
+            Some([a[0].min(b[0]) - cap, a[1] - half, a[0].max(b[0]) + cap, a[1] + half])
+        } else if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() > EPS {
+            Some([a[0] - half, a[1].min(b[1]) - cap, a[0] + half, a[1].max(b[1]) + cap])
+        } else {
+            None
+        }
     }
 }
 
@@ -200,7 +239,7 @@ pub(crate) fn painted(rects: Vec<([f64; 4], i8)>, even_odd: bool, work: &mut usi
 
 impl Default for Gs {
     fn default() -> Self {
-        Gs { ctm: Matrix::IDENTITY, fill: [0.0, 0.0, 0.0], alpha: 1.0 }
+        Gs { ctm: Matrix::IDENTITY, fill: [0.0, 0.0, 0.0], alpha: 1.0, stroke: [0.0, 0.0, 0.0], stroke_alpha: 1.0, width: 1.0, cap: 0 }
     }
 }
 
@@ -270,33 +309,43 @@ impl<'a> Walker<'a> {
                         path.unreadable = true;
                     }
                 }
-                b"g" => {
+                b"g" | b"G" => {
                     // The renderer takes operands from the end and ignores any surplus before
                     // them, so the gray level is the last operand, as for `rg` and `k`.
                     if let Some([v]) = op.nums::<1>().filter(|v| v[0].is_finite()) {
                         let v = v.clamp(0.0, 1.0);
-                        gs.fill = [v, v, v];
+                        *gs.color(op.op[0] == b'G') = [v, v, v];
                     }
                 }
-                b"rg" => {
+                b"rg" | b"RG" => {
                     if let Some([r, g, b]) = op.nums::<3>()
                         && [r, g, b].iter().all(|v| v.is_finite())
                     {
-                        gs.fill = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                        *gs.color(op.op[0] == b'R') = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
                     }
                 }
-                b"k" => {
+                b"k" | b"K" => {
                     if let Some([c, m, y, k]) = op.nums::<4>()
                         && [c, m, y, k].iter().all(|v| v.is_finite())
                     {
                         // Naive CMYK -> RGB; good enough to tell black from white.
                         let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
-                        gs.fill = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
+                        *gs.color(op.op[0] == b'K') = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
+                    }
+                }
+                b"w" => {
+                    if let Some(v) = op.num(0).filter(|v| v.is_finite() && *v >= 0.0) {
+                        gs.width = v;
+                    }
+                }
+                b"J" => {
+                    if let Some(v) = op.num(0).filter(|v| [0.0, 1.0, 2.0].contains(v)) {
+                        gs.cap = v as i64;
                     }
                 }
                 b"gs" => {
                     if let Some(name) = op.last_name() {
-                        gs.alpha = ext_alpha(self.doc, resources, name, gs.alpha);
+                        ext_state(self.doc, resources, name, gs);
                     }
                 }
                 b"re" => {
@@ -343,9 +392,15 @@ impl<'a> Walker<'a> {
                 // `b`/`b*` close the path before filling it, which the fill does anyway.
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                     let even_odd = op.op.ends_with(b"*");
-                    let filled = std::mem::take(&mut path);
-                    let skewed = filled.skewed;
-                    let rects = filled.finish();
+                    let done = std::mem::take(&mut path);
+                    if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*")
+                        && let Some(r) = done.stroked_rect(gs)
+                        && gs.stroke_alpha >= 1.0
+                    {
+                        self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
+                    }
+                    let skewed = done.skewed;
+                    let rects = done.finish();
                     if gs.alpha >= 1.0 {
                         // A skewed rectangle's box overstates any hole it cuts: count every
                         // rectangle as painted, as past `MAX_EXACT_SUBPATHS`.
@@ -356,7 +411,14 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                b"S" | b"s" | b"n" => path = Path::default(),
+                b"S" | b"s" => {
+                    if let Some(r) = std::mem::take(&mut path).stroked_rect(gs)
+                        && gs.stroke_alpha >= 1.0
+                    {
+                        self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
+                    }
+                }
+                b"n" => path = Path::default(),
                 // A curve leaves the subpath being built no rectangle; other subpaths stand.
                 b"c" | b"v" | b"y" => path.lines = None,
                 // A clipping path is not read: what it lets through is out of scope.
@@ -404,7 +466,7 @@ impl<'a> Walker<'a> {
             return Err(AuditError::TooManyForms);
         }
         // A form stream that cannot be decoded fails the audit: it might hide a cover.
-        let data = self.budget.decode_strict(stream)?;
+        let data = self.budget.decode_strict(self.doc, stream)?;
         // The XObject matrix maps form space into the user space active at `Do`.
         let mut sub_gs = gs.clone();
         sub_gs.ctm = matrix.then(&gs.ctm);
@@ -420,14 +482,34 @@ fn user_point(gs: &Gs, op: &Op) -> Option<[f64; 2]> {
     Some([x, y])
 }
 
-/// The non-stroking alpha (`/ca`) of a named ExtGState, or `current` when it sets none (a `gs`
-/// changes only the parameters its dictionary holds).
-fn ext_alpha(doc: &Document, resources: &Dict, name: &[u8], current: f64) -> f64 {
+impl Gs {
+    /// The stroking or the non-stroking color.
+    fn color(&mut self, stroking: bool) -> &mut [f64; 3] {
+        if stroking { &mut self.stroke } else { &mut self.fill }
+    }
+}
+
+/// Apply what a named ExtGState sets of the state tracked here: the non-stroking and stroking
+/// alphas (`/ca`, `/CA`), the line width (`/LW`) and the line cap (`/LC`). A key it leaves out
+/// keeps its value.
+fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
     // Borrowed, not copied: a `gs` must not cost the size of the whole ExtGState table.
     let states = resources.get(b"ExtGState").map(|o| doc.resolve(o));
     let state = states.as_deref().and_then(Object::as_dict).and_then(|d| d.get(name)).map(|o| doc.resolve(o));
-    let alpha = state.as_deref().and_then(Object::as_dict).and_then(|d| d.get(b"ca").map(|o| doc.resolve(o)).and_then(|o| o.as_f64()));
-    alpha.filter(|a| a.is_finite()).map_or(current, |a| a.clamp(0.0, 1.0))
+    let Some(state) = state.as_deref().and_then(Object::as_dict) else { return };
+    let num = |key: &[u8]| state.get(key).map(|o| doc.resolve(o)).and_then(|o| o.as_f64()).filter(|v| v.is_finite());
+    if let Some(a) = num(b"ca") {
+        gs.alpha = a.clamp(0.0, 1.0);
+    }
+    if let Some(a) = num(b"CA") {
+        gs.stroke_alpha = a.clamp(0.0, 1.0);
+    }
+    if let Some(w) = num(b"LW").filter(|w| *w >= 0.0) {
+        gs.width = w;
+    }
+    if let Some(c) = num(b"LC").filter(|c| [0.0, 1.0, 2.0].contains(c)) {
+        gs.cap = c as i64;
+    }
 }
 
 /// Every opaque filled rectangle drawn by a page's content (and its form XObjects), with paint
@@ -448,7 +530,7 @@ pub fn filled_rects(doc: &Document, page: &Dict) -> Result<Vec<FilledRect>, Audi
     let mut streams = Vec::with_capacity(contents.len());
     for c in &contents {
         if let Object::Stream(s) = &*doc.resolve(c) {
-            streams.push(budget.decode_strict(s)?);
+            streams.push(budget.decode_strict(doc, s)?);
         }
     }
     let pieces = Pieces::join(&streams);

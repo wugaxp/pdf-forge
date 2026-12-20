@@ -144,6 +144,11 @@ impl<'a> Scope<'a> {
         }
         *budget -= 1;
         let reference = expression.as_ref();
+        // A reference to a reference is no listed group: the renderer rejects the alias, so it
+        // is not taken as visible because the object it names isn't hidden.
+        if reference.is_some_and(|r| matches!(*doc.get(r), Object::Ref(_))) {
+            return None;
+        }
         if let Some(r) = reference
             && !path.insert(r)
         {
@@ -195,6 +200,9 @@ impl<'a> Scope<'a> {
             if self.hidden_layers.contains(&r) {
                 return true;
             }
+            if matches!(*doc.get(r), Object::Ref(_)) {
+                return true;
+            }
             if !path.insert(r) {
                 return true;
             }
@@ -225,8 +233,10 @@ pub(super) fn strip_hidden_layers(doc: &Document, scope: &mut Scope<'_>, ops: Ve
         match op.op.as_slice() {
             b"BDC" | b"BMC" => {
                 let this = op.is("BDC")
-                    && op.name(0) == Some(b"OC")
-                    && match op.operands.get(1) {
+                    // The tag and the property list are the last two operands, as the renderer
+                    // reads them: `(x) /OC /MC0 BDC` is a layer's block too.
+                    && op.name_back(1) == Some(b"OC")
+                    && match op.back(0) {
                         Some(Object::Name(n)) => props.get(n).is_some_and(|o| scope.layer_hidden(doc, o)),
                         Some(o) => scope.layer_hidden(doc, o),
                         None => false,

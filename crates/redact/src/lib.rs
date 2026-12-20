@@ -11,6 +11,11 @@
 //!
 //! A verification pass then re-reads every redacted page; if any glyph or inline image is still
 //! under a region the whole operation fails (callers keep the previous document: fail-closed).
+//! Finally, document metadata (`/Info` entries, XMP) that repeats the removed text is removed.
+//! Places it leaves as they are (bookmark titles, attachments, remaining comments, other XMP)
+//! are only counted when they still hold that text ([`Report::still_holding`]). Last, a shared
+//! JBIG2 symbol dictionary (`/JBIG2Globals`) that anything gone by then used leaves the file too:
+//! what still names it is stored again without it, or the redaction is refused.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -19,8 +24,12 @@ use std::collections::{HashMap, HashSet};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, Stream};
 
 pub mod codes;
+mod elsewhere;
+mod globals;
+mod identification;
 mod image;
 mod interp;
+mod metadata;
 mod overlay;
 mod pattern_guard;
 pub mod patterns;
@@ -32,8 +41,11 @@ mod tests;
 mod tests_verify;
 pub(crate) mod type3;
 pub(crate) mod type3_tables;
+pub mod user_regex;
 pub mod verify;
 
+pub use elsewhere::Elsewhere;
+pub use identification::{Claim, Identification};
 use interp::{Mode, Scope, process};
 pub use pattern_guard::PatternProblem;
 pub use verify::{Proof, ProofOptions, Snapshot};
@@ -46,12 +58,24 @@ pub enum RedactError {
     NothingToApply,
     #[error("page {0} has content that can't be read, so it can't be redacted safely")]
     Unreadable(usize),
+    /// The page tree and the renderer count a different number of pages (a page repeated in
+    /// `/Kids`, say), so a mark's page can't be matched to the page the renderer drew.
+    #[error(
+        "the document's page tree and its rendered pages disagree on how many pages there are, so the redaction could not be verified; nothing was changed"
+    )]
+    AmbiguousPages,
     /// Redact annotations with no readable area (neither usable `/QuadPoints` nor a usable `/Rect`).
     /// Skipping them would leave the text under them in the file while the others report success.
     #[error(
         "{0} redaction mark(s) have no readable area (neither usable QuadPoints nor a usable Rect), so the text under them can't be known; nothing was redacted. Remove those marks or mark the text again, then apply again"
     )]
     UnreadableMark(usize),
+    /// An annotation's position cannot be judged. Keeping it could leave its text or appearance
+    /// in a supposedly redacted file, so the caller must repair or remove it before applying.
+    #[error(
+        "annotation {annotation} on page {page} has no readable Rect of four finite numbers, so its overlap with the redaction marks can't be checked; repair or remove that annotation, then apply again (nothing was changed)"
+    )]
+    UnreadableAnnotation { page: usize, annotation: usize },
     #[error("redaction could not be verified: {0} item(s) were still found under the marks, so nothing was changed")]
     Residue(usize),
     /// A mark's overlay text has a character Helvetica can't draw; nothing was redacted.
@@ -63,6 +87,10 @@ pub enum RedactError {
         "page {0} has vertical-writing text, and PdfCraft cannot tell whether that text lies under a redaction mark or off the page yet, so the operation was refused"
     )]
     VerticalText(usize),
+    #[error(
+        "page {0} shows text in a font whose CMap has codespace ranges PdfCraft could not read, so it cannot tell which text a string holds while a redaction mark is pending; nothing was changed"
+    )]
+    DroppedCodespace(usize),
     #[error(
         "redaction appearance has invalid geometry or exceeds the 8 MiB budget; reduce the marked area, turn off repeated text or apply fewer pages at once (nothing was redacted)"
     )]
@@ -94,18 +122,82 @@ pub enum RedactError {
     /// take what no mark covers with it, unreported.
     #[error("the images under these marks are more than one redaction can decode, so nothing was changed; redact fewer pages at a time")]
     ImagesPastAllowance,
-    /// A JBIG2 image shares its `/JBIG2Globals` with a redacted one and can't be stored again
-    /// without them, so the shapes they hold, those of marks under the area included, would stay.
-    #[error(
-        "{0} JBIG2 image(s) share their symbol data with a redacted image and can't be decoded to be stored without it, so that data, which can show what is under the marks, would stay in the file; nothing was redacted"
-    )]
+    /// `/JBIG2Globals` used by something removed would stay: something that names them can't be
+    /// stored again without them, or something else refers to them. Either way the shapes they
+    /// hold, those of marks under the area included, would stay. Counts what can't be stored without
+    /// them: 0 when only something else keeps them.
+    #[error("{}", shared_jbig2_text(*.0))]
     SharedJbig2Globals(usize),
+    /// Finding what shares JBIG2 symbol data with what is being removed would read more of the file
+    /// than one run allows (`globals::RUN_BUDGET`): its images and parameters refer to the same
+    /// objects in more ways than are checked, or hold more than is decoded. Removing hidden
+    /// information says so too when the dictionaries it reads to know copies, or the images it
+    /// stores again, would decode more than its image allowance, which no choice of pages makes
+    /// smaller.
+    #[error(
+        "finding and storing again what shares JBIG2 symbol data with something being removed would read more of this file than one run allows, so it can't be shown that the data leaves with it; this was refused"
+    )]
+    SharedJbig2Budget,
+    /// What cleaning a page needs to read whole, or to find, isn't there to read: content with
+    /// bytes the parser can't read, or past what one page may read or is followed, forms nesting
+    /// past what is followed, a form whose placement can't be told. What it holds can't be shown
+    /// gone.
+    #[error("page {page} can't be redacted safely: {reason}; the operation was refused")]
+    PageRefused { page: usize, reason: String },
+    /// [`RedactError::PageRefused`] where no one page is the cause: a Type 3 font's own entries,
+    /// glyphs or forms, forms and resources shared across the document, or a page the page tree
+    /// doesn't list.
+    #[error("the document can't be redacted safely: {0}; the operation was refused")]
+    Refused(String),
     #[error(transparent)]
     Edit(#[from] pdfcraft_edit::EditError),
     #[error(transparent)]
     Form(#[from] pdfcraft_forms::FormError),
     #[error(transparent)]
     Cos(#[from] pdfcraft_cos::CosError),
+}
+
+/// What a `DecodeBudget` said when it refused: a filter's message as it stands, another error as
+/// it displays.
+fn budget_detail(error: pdfcraft_cos::CosError) -> String {
+    match error {
+        pdfcraft_cos::CosError::Filter(detail) => detail,
+        other => other.to_string(),
+    }
+}
+
+impl RedactError {
+    /// The refusal of content and forms that go past what one page may read, from what the page's
+    /// `DecodeBudget` said.
+    pub(crate) fn past_allowance(error: pdfcraft_cos::CosError) -> Self {
+        RedactError::Refused(format!("content and forms go past what one page may read ({})", budget_detail(error)))
+    }
+
+    /// The refusal of the glyph programs the document's Type 3 fonts keep, which the cleanup
+    /// reads under one allowance the size of a page's, when together they go past it.
+    pub(crate) fn past_glyph_allowance(error: pdfcraft_cos::CosError) -> Self {
+        RedactError::Refused(format!(
+            "the glyph programs the document's Type 3 fonts keep go, together, past what one page may read ({})",
+            budget_detail(error)
+        ))
+    }
+
+    /// This error as met while cleaning page `page` (1-based): a refusal names the page.
+    pub(crate) fn on_page(self, page: usize) -> Self {
+        match self {
+            RedactError::Refused(reason) => RedactError::PageRefused { page, reason },
+            other => other,
+        }
+    }
+}
+
+/// [`RedactError::SharedJbig2Globals`]'s text, which says what keeps the data.
+fn shared_jbig2_text(stuck: usize) -> String {
+    let why = match stuck {
+        0 => "something else in the file refers to JBIG2 symbol data shared with something being removed".to_string(),
+        n => format!("{n} item(s) share JBIG2 symbol data with something being removed and can't be stored without it"),
+    };
+    format!("{why}, so that data, which can show what was removed, would stay in the file; this was refused")
 }
 
 /// A redaction mark on a page.
@@ -165,12 +257,10 @@ pub struct Report {
     pub images_removed: usize,
     pub images_cleared: usize,
     /// JBIG2 images, anywhere in the document, stored again (as a cleared copy is) without the
-    /// `/JBIG2Globals` they shared with a redacted image, so those globals leave the file.
+    /// `/JBIG2Globals` they shared with something this removed, so those globals leave the file.
     pub images_restored: usize,
     pub paths_removed: usize,
     pub paths_clipped: usize,
-    /// Shadings (`sh`) whose clip could reach a mark.
-    pub shadings_removed: usize,
     pub forms_rewritten: usize,
     pub forms_removed: usize,
     pub annotations: usize,
@@ -186,11 +276,32 @@ pub struct Report {
     /// only streams a check for text left under the marks may skip: an input stream labelled
     /// like an overlay (`/PCMark /Redaction`) is checked like any other.
     pub overlays: Vec<ObjRef>,
+    /// Document information entries and XMP streams removed because they held redacted text.
+    pub metadata: usize,
+    /// What became of the PDF/A and PDF/UA identification when the catalog's XMP packet was
+    /// removed: written back in a packet of its own, or lost (see [`Identification`]).
+    pub identification: Identification,
+    /// Places this apply leaves as they are that still hold the removed text (bookmark titles,
+    /// attachments, the comments that remain, XMP on other objects), counted so the user can be
+    /// told; Remove hidden information removes them. See [`Elsewhere`] for when the counts are
+    /// of every place holding any text.
+    pub still_holding: Elsewhere,
 }
 
 pub(crate) fn rect_of(doc: &Document, o: Option<&Object>) -> Option<[f64; 4]> {
-    let v: Vec<f64> = doc.resolve(o?).as_array()?.iter().filter_map(|x| doc.resolve(x).as_f64()).collect();
-    (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+    let obj = doc.resolve(o?);
+    let [x0, y0, x1, y1] = obj.as_array()?.as_slice() else { return None };
+    let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(|x| doc.resolve(x).as_f64());
+    let (x0, y0, x1, y1) = (x0?, y0?, x1?, y1?);
+    [x0, y0, x1, y1].iter().all(|x| x.is_finite()).then(|| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+/// A mark's usable `/QuadPoints` quads ([`pdfcraft_geom::quad_points::usable_quads`]), the set the
+/// comment outlines show. Each one is finite, so the box it folds to is a real one.
+fn quad_points(doc: &Document, d: &Dict) -> Vec<[f64; 8]> {
+    let Some(q) = d.get(b"QuadPoints").map(|q| doc.resolve(q)) else { return Vec::new() };
+    let Some(a) = q.as_array() else { return Vec::new() };
+    pdfcraft_geom::quad_points::usable_quads(a.iter().map(|x| doc.resolve(x).as_f64()))
 }
 
 fn color(doc: &Document, d: &Dict, key: &[u8]) -> Option<Rgb> {
@@ -211,6 +322,47 @@ pub(crate) fn annots_of(doc: &Document, page: &Dict) -> Vec<Object> {
 /// and the audit reads it that way, so a mark it reports must not be one [`apply`] passes over.
 pub(crate) fn subtype(doc: &Document, d: &Dict) -> Option<Vec<u8>> {
     d.get(b"Subtype").and_then(|s| doc.resolve(s).as_name().map(<[u8]>::to_vec))
+}
+
+/// The annotation types (ISO 32000-2 Table 171).
+const ANNOTATION_SUBTYPES: [&[u8]; 28] = [
+    b"Text",
+    b"Link",
+    b"FreeText",
+    b"Line",
+    b"Square",
+    b"Circle",
+    b"Polygon",
+    b"PolyLine",
+    b"Highlight",
+    b"Underline",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Caret",
+    b"Stamp",
+    b"Ink",
+    b"Popup",
+    b"FileAttachment",
+    b"Sound",
+    b"Movie",
+    b"Screen",
+    b"Widget",
+    b"PrinterMark",
+    b"TrapNet",
+    b"Watermark",
+    b"3D",
+    b"Redact",
+    b"Projection",
+    b"RichMedia",
+];
+
+/// Whether `d`, an entry of `/Annots` with `/Subtype` `kind`, says it is something other than an
+/// annotation: its `/Type` is a name that isn't `/Annot` (an annotation's, "if present, shall be
+/// Annot": ISO 32000-2 Table 166) and `kind` is no annotation type. A dictionary with an
+/// annotation type is an annotation whatever its `/Type` says, since a viewer may still show it.
+fn names_another_type(doc: &Document, d: &Dict, kind: &[u8]) -> bool {
+    let other = d.get(b"Type").is_some_and(|t| doc.resolve(t).as_name().is_some_and(|n| n != b"Annot".as_slice()));
+    other && !ANNOTATION_SUBTYPES.contains(&kind)
 }
 
 /// The pop-up `d` names (`/Popup`), when it is one: it goes with `d`. Anything else it might name
@@ -250,13 +402,7 @@ pub(crate) fn marks_checked(doc: &Document) -> (Vec<Mark>, Vec<usize>) {
             if subtype(doc, d).as_deref() != Some(b"Redact") {
                 continue;
             }
-            let quads: Vec<f64> = d
-                .get(b"QuadPoints")
-                .and_then(|q| doc.resolve(q).as_array().map(|a| a.iter().filter_map(Object::as_f64).collect()))
-                .unwrap_or_default();
-            let mut rects: Vec<[f64; 4]> = quads
-                .as_chunks::<8>()
-                .0
+            let mut rects: Vec<[f64; 4]> = quad_points(doc, d)
                 .iter()
                 .map(|q| {
                     let xs = [q[0], q[2], q[4], q[6]];
@@ -268,8 +414,9 @@ pub(crate) fn marks_checked(doc: &Document) -> (Vec<Mark>, Vec<usize>) {
                         ys.iter().copied().fold(f64::MIN, f64::max),
                     ]
                 })
-                .filter(|r| r.iter().all(|v| v.is_finite()))
                 .collect();
+            // No usable quad (all absent, malformed or non-finite): the mark's `/Rect`, else it
+            // is unreadable and apply refuses it.
             if rects.is_empty()
                 && let Some(r) = rect_of(doc, d.get(b"Rect"))
             {
@@ -312,7 +459,7 @@ pub(crate) fn page_streams_within(
         match &*doc.resolve(o) {
             // Strict: a tolerant decode keeps what precedes corruption and drops the rest, which
             // still draws in viewers that read further; anything not read can't be cleaned.
-            Object::Stream(s) => data.push(budget.decode_strict(s).map_err(|_| RedactError::Unreadable(index + 1))?),
+            Object::Stream(s) => data.push(budget.decode_strict(doc, s).map_err(|_| RedactError::Unreadable(index + 1))?),
             Object::Null => data.push(Vec::new()),
             _ => return Err(RedactError::Unreadable(index + 1)),
         }
@@ -482,16 +629,16 @@ fn apply_to(doc: &mut Document, pages: Option<&[usize]>) -> Result<Report, Redac
     apply_within(doc, pages, images)
 }
 
-/// [`apply_to`], its images decoded within `images`.
-fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_cos::ImageBudget) -> Result<Report, RedactError> {
-    let (all_marks, unreadable) = marks_checked(doc);
+/// The marks on the pages being applied, refusing unreadable marks and overlay text Helvetica
+/// can't draw before anything changes.
+fn chosen_marks<'a>(pages: Option<&[usize]>, all_marks: &'a [Mark], unreadable: &[usize]) -> Result<Vec<&'a Mark>, RedactError> {
     // A mark with no readable area is not applied, and applying the others would look complete:
     // refuse before anything changes. Only the pages being applied count.
     let unreadable = unreadable.iter().filter(|page| pages.is_none_or(|p| p.contains(page))).count();
     if unreadable > 0 {
         return Err(RedactError::UnreadableMark(unreadable));
     }
-    let chosen: Vec<&Mark> = all_marks.iter().filter(|m| pages.is_none_or(|p| p.contains(&m.page))).collect();
+    let chosen: Vec<&'a Mark> = all_marks.iter().filter(|m| pages.is_none_or(|p| p.contains(&m.page))).collect();
     if chosen.is_empty() {
         return Err(RedactError::NothingToApply);
     }
@@ -503,83 +650,24 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
             pdfcraft_fonts::undrawable_message(&format!("the overlay text of a redaction mark on page {}", m.page + 1), c)
         )));
     }
-    let mut report = Report { marks: chosen.len(), ..Report::default() };
-    // `marks` visits pages in order. Keep slices of that order for appearance generation,
-    // content rewriting and verification instead of scanning all marks for every page.
-    let groups: Vec<_> = chosen.chunk_by(|a, b| a.page == b.page).filter_map(|group| group.first().map(|mark| (mark.page, group))).collect();
-    let by_page: Vec<_> = groups.iter().map(|(page, _)| *page).collect();
-    // A pattern pruned from a selected page can remain reachable through another page's
-    // resources. When a selected page had patterns, inspect every page after the rewrite.
-    let source_pages = pdfcraft_model::pages(doc);
-    let shared_pattern_possible = by_page.iter().any(|&pi| {
-        source_pages
-            .get(pi)
-            .and_then(|page| page.dict.get(b"Resources"))
-            .map(|resources| doc.resolve(resources))
-            .is_some_and(|resources| resources.as_dict().is_some_and(|dict| dict.get(b"Pattern").is_some()))
-    });
-    // Budget failures must leave even a direct library caller's document untouched.
-    let mut remaining = overlay::MAX_BYTES;
-    let overlays = groups
-        .iter()
-        .map(|&(pi, page_marks)| overlay::content(page_marks, &mut remaining).map(|content| (pi, content)))
-        .collect::<Result<Vec<_>, _>>()?;
-    report.pages = by_page.len();
-    localize_resources(doc, &by_page)?;
-    let fields = pdfcraft_forms::fields(doc);
-    let widget_owner: HashMap<ObjRef, ObjRef> = fields.iter().flat_map(|f| f.widgets.iter().map(|w| (w.obj, f.obj))).collect();
-    let field_objects: HashSet<ObjRef> = fields.iter().map(|f| f.obj).collect();
-    let listed_before = listed_annotations(doc);
-    // Page objects only; their dictionaries are read once per page below. Rebuilding the page
-    // tree inside the loop made redacting many pages O(P²).
-    let page_objects: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
-    let mut applying = Applying {
-        report,
-        doomed_fields: Vec::new(),
-        doomed_xobjects: Vec::new(),
-        retired_properties: Vec::new(),
-        widget_owner,
-        replaced_content: HashSet::new(),
-        removed_everywhere: HashSet::new(),
-        inline_removed: HashSet::new(),
-        images,
-        removed_appearances: HashSet::new(),
-        appearance_scan_limit: false,
-        pruned_patterns: Vec::new(),
-    };
-    for &(pi, page_marks) in &groups {
-        let page_obj = page_objects.get(pi).copied().ok_or(RedactError::Unreadable(pi + 1))?;
-        let page_dict = doc.get(page_obj).as_dict().cloned().ok_or(RedactError::Unreadable(pi + 1))?;
-        let page = pdfcraft_model::Page { obj: page_obj, dict: page_dict };
-        let rects: Vec<[f64; 4]> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
-        redact_page_content(doc, &mut applying, pi, &page, &rects)?;
-        remove_page_annotations(doc, &mut applying, &page, &rects, page_marks)?;
-    }
-    if applying.images.refused() > 0 {
-        return Err(RedactError::ImagesPastAllowance);
-    }
-    let Applying {
-        mut report,
-        doomed_fields,
-        doomed_xobjects,
-        retired_properties,
-        replaced_content,
-        mut removed_everywhere,
-        inline_removed,
-        mut images,
-        mut removed_appearances,
-        mut appearance_scan_limit,
-        pruned_patterns,
-        ..
-    } = applying;
+    Ok(chosen)
+}
 
-    // 2b. Replies (`/IRT`, ISO 32000-2 §12.5.6.2) to a removed annotation, and pop-ups (or any
-    // kid) of one, can be listed on another page than their parent: their `/IRT` or `/Parent`
-    // would keep the removed comment — and the QuadPoints of the redacted words — in the file.
-    // One index of who answers whom, then a single propagation over it reaches the same set as
-    // re-reading every page's `/Annots` until nothing grows. An entry written in place (a
-    // dictionary in `/Annots`, not a reference) is judged in that same propagation: it has no
-    // reference to remove elsewhere, and the pop-up it names has.
+/// 2b. Replies (`/IRT`, ISO 32000-2 §12.5.6.2) to a removed annotation, and pop-ups (or any
+/// kid) of one, can be listed on another page than their parent: their `/IRT` or `/Parent`
+/// would keep the removed comment — and the QuadPoints of the redacted words — in the file.
+/// One index of who answers whom, then a single propagation over it reaches the same set as
+/// re-reading every page's `/Annots` until nothing grows. An entry written in place (a
+/// dictionary in `/Annots`, not a reference) is judged in that same propagation: it has no
+/// reference to remove elsewhere, and the pop-up it names has.
+fn propagate_annotations(
+    doc: &mut Document,
+    report: &mut Report,
+    removed_everywhere: &mut HashSet<ObjRef>,
+    inline_removed: &HashSet<(ObjRef, usize)>,
+    removed_appearances: &mut HashSet<ObjRef>,
+    appearance_scan_limit: &mut bool,
+) -> Result<(), RedactError> {
     let mut answers: HashMap<ObjRef, Vec<(ObjRef, bool)>> = HashMap::new();
     let mut listed: Vec<(ObjRef, Vec<Object>)> = Vec::new();
     /// What decides an entry written in place's fate in the propagation, read once.
@@ -629,7 +717,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
                     // that stays on an unselected page, like one removed under a mark: the
                     // all-pages pattern check must see it.
                     if let Some(dict) = doc.get(d).as_dict() {
-                        track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
+                        track_appearances(doc, dict, removed_appearances, appearance_scan_limit);
                     }
                     queue.push(d);
                 }
@@ -661,14 +749,14 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
             if let Some(d) = listed[e.page].1.get(e.at).map(|o| doc.resolve(o))
                 && let Some(dict) = d.as_dict()
             {
-                track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
+                track_appearances(doc, dict, removed_appearances, appearance_scan_limit);
             }
             // It has no reference to remove elsewhere; the pop-up it names has.
             if let Some(p) = e.popup
                 && removed_everywhere.insert(p)
             {
                 if let Some(dict) = doc.get(p).as_dict() {
-                    track_appearances(doc, dict, &mut removed_appearances, &mut appearance_scan_limit);
+                    track_appearances(doc, dict, removed_appearances, appearance_scan_limit);
                 }
                 queue.push(p);
                 grew = true;
@@ -702,12 +790,119 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
             })?;
         }
     }
+    Ok(())
+}
+
+/// [`apply_to`], its images decoded within `images`.
+fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_cos::ImageBudget) -> Result<Report, RedactError> {
+    let (all_marks, unreadable) = marks_checked(doc);
+    let chosen = chosen_marks(pages, &all_marks, &unreadable)?;
+    let kept_before = globals::kept(doc)?;
+    let mut report = Report { marks: chosen.len(), ..Report::default() };
+    // `marks` visits pages in order. Keep slices of that order for appearance generation,
+    // content rewriting and verification instead of scanning all marks for every page.
+    let groups: Vec<_> = chosen.chunk_by(|a, b| a.page == b.page).filter_map(|group| group.first().map(|mark| (mark.page, group))).collect();
+    let by_page: Vec<_> = groups.iter().map(|(page, _)| *page).collect();
+    // A pattern pruned from a selected page can remain reachable through another page's
+    // resources. When a selected page had patterns, inspect every page after the rewrite.
+    let source_pages = pdfcraft_model::pages(doc);
+    let shared_pattern_possible = by_page.iter().any(|&pi| {
+        source_pages
+            .get(pi)
+            .and_then(|page| page.dict.get(b"Resources"))
+            .map(|resources| doc.resolve(resources))
+            .is_some_and(|resources| resources.as_dict().is_some_and(|dict| dict.get(b"Pattern").is_some()))
+    });
+    // Budget failures must leave even a direct library caller's document untouched.
+    let mut remaining = overlay::MAX_BYTES;
+    let overlays = groups
+        .iter()
+        .map(|&(pi, page_marks)| overlay::content(page_marks, &mut remaining).map(|content| (pi, content)))
+        .collect::<Result<Vec<_>, _>>()?;
+    report.pages = by_page.len();
+    localize_resources(doc, &by_page)?;
+    let fields = pdfcraft_forms::fields(doc);
+    let widget_owner: HashMap<ObjRef, ObjRef> = fields.iter().flat_map(|f| f.widgets.iter().map(|w| (w.obj, f.obj))).collect();
+    let listed_before = listed_annotations(doc);
+    // Page objects only; their dictionaries are read once per page below. Rebuilding the page
+    // tree inside the loop made redacting many pages O(P²).
+    let page_objects: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
+    let mut applying = Applying {
+        report,
+        doomed_fields: Vec::new(),
+        doomed_xobjects: Vec::new(),
+        retired_properties: Vec::new(),
+        widget_owner,
+        replaced_content: HashSet::new(),
+        removed_text: Vec::new(),
+        removed_cut: false,
+        removed_room: interp::MAX_REMOVED_BYTES,
+        removed_everywhere: HashSet::new(),
+        inline_removed: HashSet::new(),
+        images,
+        removed_appearances: HashSet::new(),
+        appearance_scan_limit: false,
+        pruned_patterns: Vec::new(),
+    };
+    for &(pi, page_marks) in &groups {
+        let page_obj = page_objects.get(pi).copied().ok_or(RedactError::Unreadable(pi + 1))?;
+        let page_dict = doc.get(page_obj).as_dict().cloned().ok_or(RedactError::Unreadable(pi + 1))?;
+        let page = pdfcraft_model::Page { obj: page_obj, dict: page_dict };
+        let rects: Vec<[f64; 4]> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
+        redact_page_content(doc, &mut applying, pi, &page, &rects).map_err(|e| e.on_page(pi + 1))?;
+        remove_page_annotations(doc, &mut applying, pi, &page, &rects, page_marks)?;
+    }
+    if applying.images.refused() > 0 {
+        return Err(RedactError::ImagesPastAllowance);
+    }
+    let Applying {
+        mut report,
+        doomed_fields,
+        doomed_xobjects,
+        retired_properties,
+        replaced_content,
+        mut removed_everywhere,
+        inline_removed,
+        removed_text,
+        removed_cut,
+        mut images,
+        mut removed_appearances,
+        mut appearance_scan_limit,
+        pruned_patterns,
+        ..
+    } = applying;
+
+    propagate_annotations(doc, &mut report, &mut removed_everywhere, &inline_removed, &mut removed_appearances, &mut appearance_scan_limit)?;
 
     // 3. Form fields with a widget under a mark (all their widgets go).
     for field in &doomed_fields {
-        if field_objects.contains(field) {
+        if pdfcraft_forms::fields(doc).iter().any(|f| f.obj == *field) {
             pdfcraft_forms::delete_field_object(doc, *field)?;
             report.fields += 1;
+        }
+    }
+    // A widget written in place on another page names its deleted field through `/Parent`, which
+    // would keep the field and its value in the file: it goes with the field.
+    if !doomed_fields.is_empty() {
+        for p in pdfcraft_model::pages(doc) {
+            let annots = annots_of(doc, &p.dict);
+            let kept: Vec<Object> = annots
+                .iter()
+                .filter(|a| {
+                    a.as_ref().is_some() || !matches!(&**a, Object::Dict(d) if d.reference(b"Parent").is_some_and(|f| doomed_fields.contains(&f)))
+                })
+                .cloned()
+                .collect();
+            if kept.len() != annots.len() {
+                report.annotations += annots.len() - kept.len();
+                doc.update_dict(p.obj, |d| {
+                    if kept.is_empty() {
+                        d.remove(b"Annots");
+                    } else {
+                        d.set(b"Annots".to_vec(), Object::Array(kept));
+                    }
+                })?;
+            }
         }
     }
 
@@ -743,7 +938,6 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     interp::check_replaced_unreachable(doc, &replaced_content)?;
     // Likewise a pruned pattern: a /Pages node above the page can still name its cell.
     interp::unlink_pruned_patterns(doc, &pruned_patterns)?;
-    report.images_restored = restore_shared_jbig2(doc, &doomed_xobjects, &mut images)?;
 
     // 5. Verify: nothing readable may remain under a region.
     let mut residue = 0;
@@ -789,80 +983,20 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // Whatever reference keeps a pruned pattern in the file -- one no walk above follows -- the
     // full save would write it: prove it safe or refuse.
     pattern_guard::check_pruned_unreachable(doc, &pruned_patterns, first_page)?;
+    // 6. The document's metadata must not keep what the pages no longer show (#2448).
+    let scrubbed = metadata::scrub(doc, &removed_text, !removed_cut)?;
+    report.metadata = scrubbed.removed;
+    report.identification = scrubbed.identification;
+    // Last of what leaves: an image that left with any of the above, the metadata removed just
+    // now included, is a user of a dictionary too. Storing images again changes no page's content
+    // or pattern cells, so the checks above hold for what follows.
+    report.images_restored = globals::unshare(doc, &kept_before, &mut images)?;
+    // What it doesn't scrub is counted, never changed.
+    report.still_holding = elsewhere::find(doc, &removed_text, !removed_cut);
     // The previous revision still holds the removed content: the next save must rewrite, and the
     // rewritten file is a different file from its source, so it gets a new identifier.
     doc.require_full_save_with_new_id();
     Ok(report)
-}
-
-/// Most XObjects followed down from the removed and replaced ones to find their JBIG2 images.
-const MAX_JBIG2_WALK: usize = 100_000;
-
-/// The `/JBIG2Globals` of a redacted JBIG2 image hold the symbol dictionary of every image that
-/// shares them (`jbig2enc -s` and most scanners give one to all the pages of a scan): the bitmaps
-/// of marks drawn only under the area too. The image itself is replaced or removed, but the globals
-/// would stay for as long as another image uses them. So every image that uses the globals of a
-/// removed or replaced image (`doomed`), or of one drawn in a removed or replaced form, is decoded
-/// and stored again in place without them, as a cleared copy is, and a full save then leaves them
-/// out. An image that can't be stored again refuses the redaction (nothing changes, as `apply`
-/// works on a copy), but for a removed or replaced one, which is either unlinked or still drawn
-/// whole on another page. They are decoded within what is left of the run's allowance (`images`);
-/// past it the redaction is refused as one clearing too many images is. Returns how many images
-/// that weren't removed or replaced were stored again.
-fn restore_shared_jbig2(doc: &mut Document, doomed: &[ObjRef], images: &mut pdfcraft_cos::ImageBudget) -> Result<usize, RedactError> {
-    let mut globals = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut stack: Vec<ObjRef> = doomed.to_vec();
-    while let Some(r) = stack.pop() {
-        if !seen.insert(r) || seen.len() > MAX_JBIG2_WALK {
-            continue;
-        }
-        let object = doc.get(r);
-        let Object::Stream(s) = &*object else { continue };
-        if let Some(g) = doc.jbig2_globals_ref(s) {
-            globals.insert(g);
-        }
-        // A form's images, and its forms' (an image's /SMask is a stream of its own, found below).
-        let resources = s.dict.get(b"Resources").map(|r| doc.resolve(r));
-        let xobjects = resources.as_deref().and_then(Object::as_dict).and_then(|d| d.get(b"XObject")).map(|x| doc.resolve(x));
-        if let Some(x) = xobjects.as_deref().and_then(Object::as_dict) {
-            stack.extend(x.iter().filter_map(|(_, v)| v.as_ref()));
-        }
-        if let Some(m) = s.dict.get(b"SMask").and_then(Object::as_ref) {
-            stack.push(m);
-        }
-    }
-    if globals.is_empty() {
-        return Ok(0);
-    }
-    let sharing: Vec<ObjRef> = doc
-        .scan_objects()
-        .filter(|(_, o)| matches!(&**o, Object::Stream(s) if doc.jbig2_globals_ref(s).is_some_and(|g| globals.contains(&g))))
-        .map(|(r, _)| r)
-        .collect();
-    let doomed: HashSet<ObjRef> = doomed.iter().copied().collect();
-    let (mut restored, mut stuck, mut past_allowance) = (0, 0, false);
-    for r in sharing {
-        let object = doc.get(r);
-        let Object::Stream(s) = &*object else { continue };
-        let refused = images.refused();
-        match image::without_globals(doc, s, images) {
-            Some(new) => {
-                doc.set(r, Object::Stream(new));
-                restored += usize::from(!doomed.contains(&r));
-            }
-            None if doomed.contains(&r) => {}
-            None if images.refused() > refused => past_allowance = true,
-            None => stuck += 1,
-        }
-    }
-    if past_allowance {
-        return Err(RedactError::ImagesPastAllowance);
-    }
-    if stuck > 0 {
-        return Err(RedactError::SharedJbig2Globals(stuck));
-    }
-    Ok(restored)
 }
 
 /// What applying the marks collects across pages.
@@ -880,6 +1014,13 @@ struct Applying {
     /// took out, by position in that page's `/Annots`: they have no reference for the propagation
     /// to hold, and step 2b's rewrite drops them by position.
     inline_removed: HashSet<(ObjRef, usize)>,
+    /// The text of the removed glyphs, for the metadata check at the end.
+    removed_text: Vec<String>,
+    /// Some removed text was too long to keep whole for that check.
+    removed_cut: bool,
+    /// Bytes of removed text later pages may still keep (`interp::MAX_REMOVED_BYTES` for the
+    /// document).
+    removed_room: usize,
     /// What clearing images may spend, across the run's pages.
     images: pdfcraft_cos::ImageBudget,
     /// Appearance streams of the annotations removed, on any page: one shared with a kept
@@ -899,14 +1040,31 @@ fn redact_page_content(
     page: &pdfcraft_model::Page,
     rects: &[[f64; 4]],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_xobjects, retired_properties, replaced_content, images, pruned_patterns, .. } = applying;
+    let Applying {
+        report,
+        doomed_xobjects,
+        retired_properties,
+        replaced_content,
+        removed_text,
+        removed_cut,
+        removed_room,
+        images,
+        pruned_patterns,
+        ..
+    } = applying;
     // 1. Content.
     let mut budget = pdfcraft_cos::DecodeBudget::page();
     let (list, mut data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
     let resources = page.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
-    let out = {
-        let mut scope = Scope::new(rects, Mode::Apply, report, budget, images);
-        process(doc, &mut scope, &data, &resources, pdfcraft_content::Matrix::IDENTITY)
+    // What the walk leaves of the page's allowance, the cleanups below spend.
+    let (out, mut budget) = {
+        let mut scope = Scope::new(rects, Mode::Apply, report, budget, images).with_removed_room(*removed_room);
+        let out = process(doc, &mut scope, &data, &resources, pdfcraft_content::Matrix::IDENTITY);
+        scope.flush();
+        removed_text.append(&mut scope.removed_text);
+        *removed_cut |= scope.removed_cut;
+        *removed_room = scope.removed_room;
+        (out, scope.into_budget())
     };
     // Fail closed: the interpreter lays vertical-writing text out horizontally, so it cannot
     // tell whether those glyphs lie under a mark. Rather than report success and possibly
@@ -914,15 +1072,20 @@ fn redact_page_content(
     // document). The error does not claim the text was under the mark. Full vertical-text
     // removal is a future enhancement.
     if let Some(error) = out.error {
-        return Err(error.into());
+        return Err(error);
     }
     if out.vertical {
         return Err(RedactError::VerticalText(pi + 1));
     }
+    if out.dropped_codes {
+        return Err(RedactError::DroppedCodespace(pi + 1));
+    }
     // An inline image the renderer reads no image for (no `EI` it accepts, or parameters it
     // can't read): where the page's operators resume after it is a guess, so neither removal
-    // nor the verify pass can be trusted on this page.
-    if out.ambiguous {
+    // nor the verify pass can be trusted on this page. Likewise bytes the parser can't read in
+    // what the walk read, the page's content or a form under a mark: text they hide is neither
+    // found nor removed, and other readers may draw it.
+    if out.ambiguous || out.unparsed {
         return Err(RedactError::Unreadable(pi + 1));
     }
     doomed_xobjects.extend_from_slice(&out.doomed);
@@ -966,12 +1129,14 @@ fn redact_page_content(
         let mut res = resources.clone();
         if !out.xobjects.is_empty() || !out.replaced.is_empty() {
             let mut xo = res.get(b"XObject").and_then(|x| doc.resolve(x).as_dict().cloned()).unwrap_or_default();
-            // A full save keeps whatever is still referenced: unlink the originals this page no
-            // longer draws so the removed image or form bytes cannot survive in the saved file.
-            interp::prune(&mut xo, &out.replaced, &new_content);
+            // The rewritten XObjects first, as for a rewritten form: one left without resources of
+            // its own draws through these, and `prune` follows it only under a name it can find.
             for (n, r) in &out.xobjects {
                 xo.set(n.clone(), Object::Ref(*r));
             }
+            // A full save keeps whatever is still referenced: unlink the originals this page no
+            // longer draws so the removed image or form bytes cannot survive in the saved file.
+            interp::prune(doc, &mut budget, &mut xo, &out.replaced, &new_content)?;
             res.set(b"XObject".to_vec(), Object::Dict(xo));
         }
         // A pattern this page selected but no surviving paint draws leaves its resources, so
@@ -979,8 +1144,8 @@ fn redact_page_content(
         // A Type 3 glyph without resources paints with patterns nobody tracked: keep them all.
         let painted = if out.keeps_all_patterns { &out.patterns_seen } else { &out.patterns_painted };
         report.patterns_removed += interp::prune_patterns(doc, &mut res, &out.patterns_seen, painted, pruned_patterns);
-        retired_properties.extend(interp::prune_properties(doc, &mut res, &new_content)?);
-        type3::prune_type3_from_resources(doc, &mut res, &new_content)?;
+        retired_properties.extend(interp::prune_properties(doc, &mut budget, &mut res, &new_content)?);
+        type3::prune_type3_from_resources(doc, &mut budget, &mut res, &new_content, Some(&page.dict))?;
         doc.update_dict(page.obj, |d| {
             d.set(b"Contents".to_vec(), Object::Array(new_list));
             d.set(b"Resources".to_vec(), Object::Dict(res));
@@ -1001,6 +1166,7 @@ fn redact_page_content(
 fn remove_page_annotations(
     doc: &mut Document,
     applying: &mut Applying,
+    pi: usize,
     page: &pdfcraft_model::Page,
     rects: &[[f64; 4]],
     page_marks: &[&Mark],
@@ -1028,7 +1194,15 @@ fn remove_page_annotations(
         if kind == b"Popup" {
             continue;
         }
-        if rect_of(doc, d.get(b"Rect")).is_some_and(|b| rects.iter().any(|x| pdfcraft_content::overlaps(*x, b, 0.0))) {
+        // A graphics state or a font that a writer listed in `/Annots` is not an annotation:
+        // it has no `/Rect` to read and nothing a viewer shows, so it stays and Apply goes on.
+        if names_another_type(doc, d, &kind) {
+            continue;
+        }
+        // Unknown geometry is not evidence that the annotation misses every mark. Refuse rather
+        // than keep potentially sensitive annotation text or appearances after a successful apply.
+        let bounds = rect_of(doc, d.get(b"Rect")).ok_or(RedactError::UnreadableAnnotation { page: pi + 1, annotation: i + 1 })?;
+        if rects.iter().any(|x| pdfcraft_content::overlaps(*x, bounds, 0.0)) {
             match a.as_ref() {
                 Some(r) => {
                     removed.insert(r);
@@ -1086,10 +1260,14 @@ pub fn clear_marks(doc: &mut Document, pages: Option<&[usize]>) -> Result<usize,
     let doomed = pdfcraft_annot::with_replies_and_popups(doc, &listed, targets.iter().copied());
     for p in pdfcraft_model::pages(doc) {
         let annots = annots_of(doc, &p.dict);
-        let kept: Vec<Object> = annots.iter().filter(|a| !pdfcraft_annot::goes_with(a, &doomed)).cloned().collect();
+        let kept: Vec<Object> = annots.iter().filter(|a| !pdfcraft_annot::goes_with(doc, a, &doomed)).cloned().collect();
+        // A group subordinate of a mark stays, as when a comment's group primary is deleted, and
+        // loses its `/IRT`: through it the mark would stay in the file.
+        let kept = pdfcraft_annot::release_members(doc, kept, &doomed)?;
         // As deleting a comment does: a page whose marks were all it had loses `/Annots` again,
-        // and an indirect array stays the one object the page points to.
-        if kept.len() != annots.len() {
+        // and an indirect array stays the one object the page points to. A page whose inline
+        // member lost its `/IRT` is written too.
+        if kept != annots {
             pdfcraft_annot::set_annots(doc, p.obj, kept)?;
         }
     }
@@ -1107,4 +1285,16 @@ pub(crate) fn resolve_chain(doc: &pdfcraft_cos::Document, o: &pdfcraft_cos::Obje
         o = doc.resolve(&o);
     }
     o
+}
+
+/// The name to save a document under after [`apply`]: `_Redacted` before the extension, as
+/// Acrobat appends it ("contract.pdf" gives "contract_Redacted.pdf"). The `.pdf` extension is
+/// matched in any letter case. A name that already ends in `_Redacted` keeps it once.
+pub fn redacted_file_name(name: &str) -> String {
+    let cut = name.len().saturating_sub(4);
+    let stem = match (name.get(..cut), name.get(cut..)) {
+        (Some(stem), Some(ext)) if ext.eq_ignore_ascii_case(".pdf") => stem,
+        _ => name,
+    };
+    if stem.ends_with("_Redacted") { format!("{stem}.pdf") } else { format!("{stem}_Redacted.pdf") }
 }

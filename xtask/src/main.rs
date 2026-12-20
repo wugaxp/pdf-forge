@@ -12,8 +12,10 @@ mod license_check;
 mod macos_integration;
 mod netcheck;
 mod parity;
+mod pdf_deps;
 mod screenshots;
 mod version;
+mod web;
 
 type Command = fn(&[String]) -> anyhow::Result<()>;
 
@@ -25,11 +27,14 @@ const COMMANDS: &[(&str, &str, Command)] = &[
         version_cmd,
     ),
     ("layers", "Enforce the crate dependency layering (plan/architecture.md §3)", gates::layers),
+    ("pdf-deps", "Check the pinned shared PDF reader, its backend and the local inspector", |_| {
+        pdf_deps::run(&gates::root()).map_err(anyhow::Error::msg)
+    }),
     ("wasm", "cargo check --target wasm32-unknown-unknown for every crate below L8, in one call", gates::wasm),
     ("deny", "Dependency licences, bans, sources and advisories (deny.toml; needs cargo-deny)", gates::deny),
     (
         "ci",
-        "the version-pin agreement check first, then fmt --check, clippy -D warnings, the CLI without default features, test, i18n-report, layers, wasm, license-check (licence documents and attribution; it runs the assets policy), deny, parity (stops at first failure)",
+        "the version-pin agreement check first, then fmt --check, clippy -D warnings, the CLI without default features, test, i18n-report, layers, wasm, license-check (licence documents and attribution; it runs the assets policy), deny, parity (runs every step, then reports each failure)",
         gates::ci,
     ),
     ("test", "Workspace tests: cargo nextest (cargo test when it is missing), then doctests", gates::test),
@@ -59,6 +64,11 @@ const COMMANDS: &[(&str, &str, Command)] = &[
     ("screenshots", "Regenerate the reference screenshots in docs/images/ and their ATTRIBUTION entries", screenshots::run),
     ("models", "Fetch the OCR models (ATTRIBUTION.toml kind = \"model\") into assets/models/, verified by SHA-256", assets::models),
     ("demo-pdf", "Build dist/demo/pdfcraft-showcase.pdf (needs Google Chrome or Chromium)", demo_pdf::run),
+    (
+        "web-worker-link",
+        "Hash the web build's OCR worker files and name the worker in index.html (a Trunk post-build hook runs it)",
+        web::worker_link,
+    ),
 ];
 
 fn version_cmd(args: &[String]) -> anyhow::Result<()> {

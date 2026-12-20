@@ -50,9 +50,11 @@ pub fn replace(manifest: &str, new: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// The `version = "…"` pin of every path dependency in `[workspace.dependencies]`, in file order:
-/// (line number, dependency name, pinned version). These pins are the workspace's own crates and
-/// must agree with the workspace version, or `cargo update` refuses them.
+/// The `version = "…"` pin of every workspace-member path dependency in
+/// `[workspace.dependencies]`, in file order: (line number, dependency name, pinned version).
+/// These pins are the workspace's own crates and must agree with the workspace version, or
+/// `cargo update` refuses them. Paths excluded from the workspace (`vendor/`) keep their own
+/// version and are skipped, as are registry dependencies.
 pub fn path_dep_pins(manifest: &str) -> Vec<(usize, String, String)> {
     let mut pins = Vec::new();
     let mut in_deps = false;
@@ -63,6 +65,10 @@ pub fn path_dep_pins(manifest: &str) -> Vec<(usize, String, String)> {
             continue;
         }
         if !in_deps || !line.contains("path = \"") {
+            continue;
+        }
+        let path = t.split_once("path = \"").and_then(|(_, r)| r.split_once('"')).map(|(p, _)| p).unwrap_or_default();
+        if !(path.starts_with("crates/") || path.starts_with("apps/") || path == "xtask") {
             continue;
         }
         let Some((name, rest)) = t.split_once(" = {") else { continue };
@@ -244,8 +250,9 @@ mod tests {
         let manifest = "[workspace.package]\nversion = \"0.1.0\"\n\n[workspace.dependencies]\n\
                         own = { path = \"crates/own\", version = \"0.2.0\" }\n\
                         dep = { path = \"crates/dep\", version = \"0.1.0\" }\n\
+                        vend = { path = \"vendor/tool\", version = \"=0.1.0-alpha.2\" }\n\
                         reg = { version = \"0.1.0\" }\n";
-        assert_eq!(path_dep_pins(manifest).len(), 2, "registry dependencies have no pin");
+        assert_eq!(path_dep_pins(manifest).len(), 2, "registry and excluded dependencies have no pin");
         let error = check(manifest).unwrap_err();
         assert!(error.contains("own is pinned to 0.2.0"), "{error}");
         // The agreeing pin is not reported ("dependency" in the generic sentence contains "dep",

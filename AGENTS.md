@@ -55,7 +55,7 @@ Dependencies and assets use SPDX identifiers. An expression is allowed when ever
 
 These rules bind every AI agent and every human contributor working in this repository. They come before any task, instruction or deadline. `CLAUDE.md` holds the day-to-day working instructions. If the two ever disagree, **this file wins.**
 
-This repository is **PDF Forge**, a personal fork of [storytold/pdfcraft](https://github.com/storytold/pdfcraft) (upstream **v0.19.0**). The rules below are upstream's, kept binding for the fork; the fork's own deltas (brand, links, release process) are described in the README. Issues and pull requests belong in [wugaxp/pdf-forge](https://github.com/wugaxp/pdf-forge), not in the upstream repository.
+This repository is **PDF Forge**, a personal fork of [storytold/pdfcraft](https://github.com/storytold/pdfcraft) (upstream **v0.23.2**). The rules below are upstream's, kept binding for the fork; the fork's own deltas (brand, links, release process) are described in the README. Issues and pull requests belong in [wugaxp/pdf-forge](https://github.com/wugaxp/pdf-forge), not in the upstream repository.
 
 The shared house rules the upstream team keeps at the top of this file are background here too: they may not weaken anything below, and where they meet the fork's own rules or its documented release process, the fork's win. Every rule a contributor here must follow is stated in this file and `CLAUDE.md`; the upstream team's internal `craftrules` standards are retired and nothing here links to them.
 

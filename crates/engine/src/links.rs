@@ -16,14 +16,14 @@ pub struct Link {
     pub command: &'static str,
     pub label: &'static str,
     pub url: &'static str,
-    /// Lucide icon name.
+    /// Icon name: a name of the UI catalogue, or one of the app's own set.
     pub icon: &'static str,
 }
 
 /// In the order they are shown.
 pub const LINKS: &[Link] = &[
     Link { command: "help.github", label: "PDF Forge on GitHub", url: GITHUB, icon: "code-xml" },
-    Link { command: "help.upstream", label: "Upstream PdfCraft", url: UPSTREAM, icon: "external-link" },
+    Link { command: "help.upstream", label: "Upstream PdfCraft", url: UPSTREAM, icon: "arrow-up-right" },
 ];
 
 pub fn for_command(id: &str) -> Option<&'static Link> {
