@@ -261,24 +261,6 @@ fn push_bounded(out: &mut String, text: &str, max: usize) -> bool {
     end < text.len()
 }
 
-#[cfg(test)]
-mod copy_bound_tests {
-    use super::push_bounded;
-
-    #[test]
-    fn a_page_past_the_limit_is_cut_at_a_character_boundary() {
-        let mut out = String::from("ab");
-        // 2 + newline leaves 3 bytes: "é" is two, so only one fits before the cut
-        assert!(push_bounded(&mut out, "éé", 6));
-        assert_eq!(out, "ab\né");
-        assert!(out.len() <= 6);
-        assert!(push_bounded(&mut out, "x", 6) || out.len() <= 6);
-        let mut fits = String::new();
-        assert!(!push_bounded(&mut fits, "abc", 3));
-        assert_eq!(fits, "abc");
-    }
-}
-
 pub struct PasswordPrompt {
     pub name: String,
     pub path: Option<String>,
@@ -403,4 +385,22 @@ pub enum OpenOutcome {
     /// The file could not be read or opened; the user was told this text, which the control
     /// reply carries too.
     Failed(String),
+}
+
+#[cfg(test)]
+mod copy_bound_tests {
+    use super::push_bounded;
+
+    #[test]
+    fn a_page_past_the_limit_is_cut_at_a_character_boundary() {
+        let mut out = String::from("ab");
+        // 2 + newline leaves 3 bytes: "é" is two, so only one fits before the cut
+        assert!(push_bounded(&mut out, "éé", 6));
+        assert_eq!(out, "ab\né");
+        assert!(out.len() <= 6);
+        assert!(push_bounded(&mut out, "x", 6) || out.len() <= 6);
+        let mut fits = String::new();
+        assert!(!push_bounded(&mut fits, "abc", 3));
+        assert_eq!(fits, "abc");
+    }
 }
