@@ -16,7 +16,7 @@ sha256 = "cd7032ea33b71427f188e34ffb4aee9d6868a57fd196037c5c8b2be03a2a0352"
 [[document]]
 source = "NOTICE"
 destination = "NOTICE"
-sha256 = "c0cd7347f4c596dc01ac7fdc4aca323b6ba97385eb399bc5dd40e460bacf247d"
+sha256 = "2700ea653ccb1252d61eaa8b7b90ccab2905006d7024f7dd283040722834d252"
 
 [[document]]
 source = "vendor/edit-session/LICENSE-MIT"
@@ -38,7 +38,7 @@ sha256 = "64a3137e3d5cc41e5b78d2ad8dd9ddddd6588283f9f7b3128aa6a8a50852fb9a"
 [[document]]
 source = "assets/app-icon/LICENSE.txt"
 destination = "assets/app-icon/LICENSE.txt"
-sha256 = "b768acafe6cbad8247eedf86b5b5381feefcd4ee0f8c7808b86811bc687cf37b"
+sha256 = "e67822487ab88e3910b3ba2ab0dc404b515235686334e4c737f85dd90f6b7dfd"
 
 [[document]]
 source = "assets/fonts/OFL-DancingScript.txt"
@@ -68,7 +68,7 @@ sha256 = "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
 [[document]]
 source = "docs/brand/LICENSE-brand.txt"
 destination = "docs/brand/LICENSE-brand.txt"
-sha256 = "0f33f48e7a96cd359d4e4e5b11424b13cebeb59cc70c77928186695e4173585c"
+sha256 = "ead2f0b4761a03e6d9747b3db98b71e01909f6dc18646151d569336047266a7d"
 
 [[document]]
 source = "licenses/CMap-LICENSE.txt"

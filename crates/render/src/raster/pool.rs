@@ -602,6 +602,7 @@ fn wait_test_gate(shared: &Shared, req: RenderRequest) {
 
 /// The placeholder page for a request skipped earlier: rendering it again would stall the
 /// worker. `false` when the pool is gone.
+#[cfg(not(target_arch = "wasm32"))]
 fn send_stuck(out: &WorkQueue, req: RenderRequest) -> bool {
     let error = format!("page {} was skipped earlier because rendering failed or took too long", req.page + 1);
     let page =
