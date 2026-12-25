@@ -501,9 +501,9 @@ mod tests {
     fn a_gone_remembered_or_document_folder_is_not_offered() {
         let root = TempDir::new("gone");
         let existing = root.subdir("existing");
-        let doc = root.subdir("gone-doc").join("a.pdf");
+        let doc = root.0.join("gone-doc").join("a.pdf");
         let mut folders = HashMap::new();
-        folders.insert(doc.clone(), root.subdir("gone-picked"));
+        folders.insert(doc.clone(), root.0.join("gone-picked"));
         assert_eq!(
             export_start_folder(Some(&doc), &folders, Some(&existing)),
             Some(existing.clone()),
