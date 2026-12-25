@@ -74,6 +74,8 @@ struct PrefsDraft {
     reading_colors: pdfcraft_render::ReadingColors,
     // The picker stays editable even when the custom palette currently equals a preset.
     custom_reading_colors: bool,
+    /// The custom colours, kept while a preset or Off is chosen so Custom brings them back.
+    custom_reading_params: Option<pdfcraft_render::ReadingParams>,
     default_mode: Mode,
     view_defaults: ViewDefaults,
     full_screen_fill: bool,
@@ -110,6 +112,7 @@ impl PrefsDraft {
             show_page_edge_shadows: app.show_page_edge_shadows,
             reading_colors: app.reading_colors,
             custom_reading_colors: app.reading_colors.mode_name() == "custom",
+            custom_reading_params: if app.reading_colors.mode_name() == "custom" { app.reading_colors.params } else { app.custom_reading_colors },
             default_mode: app.default_mode,
             view_defaults: app.view_defaults,
             full_screen_fill: app.full_screen_fill,
@@ -151,6 +154,7 @@ impl PrefsDraft {
             show_page_edge_shadows: true,
             reading_colors: Default::default(),
             custom_reading_colors: false,
+            custom_reading_params: None,
             default_mode: Mode::AllTools,
             view_defaults: ViewDefaults::default(),
             full_screen_fill: true,
@@ -438,11 +442,21 @@ impl PreferencesModel for Prefs<'_> {
             ("appearance.highlight_fields", PrefValue::Bool(v)) => d.highlight_fields = v,
             ("appearance.reading.mode", PrefValue::Choice(id)) => {
                 if id == "custom" {
+                    // The custom colours chosen before come back; without any, Custom starts
+                    // from the preset shown, or black on white from Off.
+                    if !d.custom_reading_colors
+                        && let Some(params) = d.custom_reading_params
+                    {
+                        d.reading_colors = pdfcraft_render::ReadingColors { params: Some(params) };
+                    }
                     d.custom_reading_colors = true;
                     if d.reading_colors.params.is_none() {
                         d.reading_colors = pdfcraft_render::ReadingColors::BLACK_ON_WHITE;
                     }
                 } else if let Some((.., colors)) = reading_presets().into_iter().find(|(name, ..)| *name == id) {
+                    if d.custom_reading_colors {
+                        d.custom_reading_params = d.reading_colors.params;
+                    }
                     d.custom_reading_colors = false;
                     d.reading_colors = colors;
                 }
@@ -562,6 +576,7 @@ impl PreferencesModel for Prefs<'_> {
                 d.show_page_edge_shadows = fresh.show_page_edge_shadows;
                 d.reading_colors = fresh.reading_colors;
                 d.custom_reading_colors = fresh.custom_reading_colors;
+                d.custom_reading_params = fresh.custom_reading_params;
                 d.highlight_fields = fresh.highlight_fields;
             }
             "documents" => {
@@ -608,6 +623,11 @@ impl PreferencesDraft for Prefs<'_> {
         let mut saved = PrefsDraft::from_app(self.app);
         // Opening the custom colour controls is a UI choice, even if no colour has changed.
         saved.custom_reading_colors = self.draft.custom_reading_colors;
+        // While Custom is chosen the palette being edited is `reading_colors`; the remembered one follows it when it
+        // is applied, so it is no change of its own.
+        if self.draft.custom_reading_colors {
+            saved.custom_reading_params = self.draft.custom_reading_params;
+        }
         *self.draft != saved || *self.selection != SelectionChange::default()
     }
 
@@ -645,6 +665,7 @@ impl PreferencesDraft for Prefs<'_> {
         }
         self.app.show_page_edge_shadows = d.show_page_edge_shadows;
         self.app.set_reading_colors(d.reading_colors);
+        self.app.custom_reading_colors = if d.custom_reading_colors { d.reading_colors.params } else { d.custom_reading_params };
         self.app.default_mode = d.default_mode;
         self.app.view_defaults = d.view_defaults;
         self.app.full_screen_fill = d.full_screen_fill;

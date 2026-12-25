@@ -3,7 +3,8 @@
 //! The export runs as a job and reports progress in the notice bar; the files go through the host's
 //! file service, which downloads them on the web.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::host::queue::Priority;
@@ -286,7 +287,65 @@ fn run(task: ExportTask<'_>, mut sink: impl FnMut(&str, Vec<u8>) -> Result<(), S
     }
 }
 
+/// Choose the starting folder for an export picker (#9214):
+/// 1. the folder picked for an export of `doc_path` earlier in this run (if it still exists);
+/// 2. `doc_path`'s own folder (if it exists on disk);
+/// 3. `fallback` (whatever unsaved/new documents fall back to).
+pub(crate) fn export_start_folder(doc_path: Option<&Path>, session_folders: &HashMap<PathBuf, PathBuf>, fallback: Option<&Path>) -> Option<PathBuf> {
+    export_start_folder_with(doc_path, session_folders, fallback, Path::is_dir)
+}
+
+fn export_start_folder_with(
+    doc_path: Option<&Path>,
+    session_folders: &HashMap<PathBuf, PathBuf>,
+    fallback: Option<&Path>,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(doc_path) = doc_path {
+        if let Some(remembered) = session_folders.get(doc_path).filter(|d| !d.as_os_str().is_empty() && dir_exists(d)) {
+            return Some(remembered.clone());
+        }
+        if let Some(parent) = doc_path.parent().filter(|d| !d.as_os_str().is_empty() && dir_exists(d)) {
+            return Some(parent.to_path_buf());
+        }
+    }
+    fallback.filter(|d| !d.as_os_str().is_empty() && dir_exists(d)).map(Path::to_path_buf)
+}
+
 impl PdfCraftApp {
+    /// Remember `dir` as the export folder for `doc_path` for the rest of this run (never saved to prefs).
+    pub(crate) fn remember_export_folder(&mut self, doc_path: PathBuf, dir: PathBuf) {
+        if !dir.as_os_str().is_empty() {
+            self.export_folders.insert(doc_path, dir);
+        }
+    }
+
+    /// Remember `dir` for document `id` under its path now, not the one `captured` when its picker
+    /// opened: the panel can be modeless (macOS) and a rename or Save As meanwhile moved the document.
+    pub(crate) fn remember_export_folder_of(&mut self, id: crate::DocId, captured: Option<PathBuf>, dir: PathBuf) {
+        let path = self.session.get(id).and_then(|d| d.path.as_deref().map(PathBuf::from)).or(captured);
+        if let Some(path) = path {
+            self.remember_export_folder(path, dir);
+        }
+    }
+
+    /// Carry a document's remembered export folder to `new` after Save As or Rename. `old` is `None`
+    /// for a document that had no file yet.
+    pub(crate) fn move_export_folder(&mut self, old: Option<&Path>, new: PathBuf) {
+        if old == Some(new.as_path()) {
+            return;
+        }
+        // The file saved over at `new` no longer exists as itself, so its remembered folder goes too.
+        match old.and_then(|old| self.export_folders.remove(old)) {
+            Some(dir) => {
+                self.export_folders.insert(new, dir);
+            }
+            None => {
+                self.export_folders.remove(&new);
+            }
+        }
+    }
+
     /// Start exporting the active document with the dialog's settings.
     pub(crate) fn start_export(&mut self, ctx: &egui::Context, kind: ExportKind) {
         // What's typed in a form field is part of the document (#166).
@@ -300,6 +359,8 @@ impl PdfCraftApp {
         let Some(doc) = self.session.get(id) else { return };
         let src = doc.export_source();
         let stem = doc.name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
+        #[cfg(not(target_arch = "wasm32"))]
+        let doc_path = doc.path.as_deref().map(PathBuf::from);
         let current = self.views[view].current();
         let pages = self.export_draft.range.pages(src.pages, current, &[]);
         let dpi = self.export_draft.dpi;
@@ -310,9 +371,17 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         task(self, PathBuf::new());
         #[cfg(not(target_arch = "wasm32"))]
-        self.pick_first(PickRequest::folder("export.folder").title(tl!("Choose a folder for the exported files")), None, move |app, _, dir| {
-            task(app, dir)
-        });
+        {
+            let fallback = self.host.files().last_folder("export.folder");
+            let mut request = PickRequest::folder("export.folder").title(tl!("Choose a folder for the exported files"));
+            if let Some(dir) = export_start_folder(doc_path.as_deref(), &self.export_folders, fallback.as_deref()) {
+                request = request.directory(dir);
+            }
+            self.pick_first(request, None, move |app, _, dir| {
+                app.remember_export_folder_of(id, doc_path.clone(), dir.clone());
+                task(app, dir)
+            });
+        }
     }
 
     /// Submits the export of `task` into `dir` (empty on the web).
@@ -368,4 +437,88 @@ struct ExportTask_ {
     min_side: u32,
     pages: Vec<usize>,
     stem: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::export_start_folder;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("pdfcraft-export-folder-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test folder");
+            Self(dir)
+        }
+
+        fn subdir(&self, name: &str) -> PathBuf {
+            let dir = self.0.join(name);
+            std::fs::create_dir_all(&dir).expect("create test subfolder");
+            dir
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn doc_in_existing_folder_proposes_its_folder_over_fallback() {
+        let root = TempDir::new("existing");
+        let doc_dir = root.subdir("doc");
+        let fallback = root.subdir("fallback");
+        let doc = doc_dir.join("a.pdf");
+        assert_eq!(
+            export_start_folder(Some(&doc), &HashMap::new(), Some(&fallback)),
+            Some(doc_dir),
+            "the document's folder wins over the last-used fallback"
+        );
+    }
+
+    #[test]
+    fn remembered_folder_for_this_document_wins_over_its_own_folder() {
+        let root = TempDir::new("remembered");
+        let doc_dir = root.subdir("doc");
+        let picked = root.subdir("picked");
+        let doc = doc_dir.join("a.pdf");
+        let mut folders = HashMap::new();
+        folders.insert(doc.clone(), picked.clone());
+        assert_eq!(export_start_folder(Some(&doc), &folders, None), Some(picked));
+    }
+
+    #[test]
+    fn a_gone_remembered_or_document_folder_is_not_offered() {
+        let root = TempDir::new("gone");
+        let existing = root.subdir("existing");
+        let doc = root.subdir("gone-doc").join("a.pdf");
+        let mut folders = HashMap::new();
+        folders.insert(doc.clone(), root.subdir("gone-picked"));
+        assert_eq!(
+            export_start_folder(Some(&doc), &folders, Some(&existing)),
+            Some(existing.clone()),
+            "a remembered folder that no longer exists falls back"
+        );
+        assert_eq!(export_start_folder(None, &HashMap::new(), Some(&existing)), Some(existing));
+        assert_eq!(export_start_folder(None, &HashMap::new(), Some(&root.0.join("missing"))), None, "a gone fallback is not offered");
+        assert_eq!(export_start_folder(Some(Path::new("")), &HashMap::new(), None), None, "empty folder names are skipped");
+    }
+
+    #[test]
+    fn unsaved_documents_use_the_fallback_when_it_exists() {
+        let root = TempDir::new("unsaved");
+        let fallback = root.subdir("fallback");
+        assert_eq!(export_start_folder(None, &HashMap::new(), Some(&fallback)), Some(fallback));
+        assert_eq!(export_start_folder(None, &HashMap::new(), None), None);
+    }
 }

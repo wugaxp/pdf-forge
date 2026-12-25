@@ -164,9 +164,10 @@ struct TsvRow<'a> {
 }
 
 /// Parse one TSV row; `None` for anything unreadable (short rows, non-numeric fields), which
-/// is skipped rather than trusted. A row with non-finite numbers or a negative width or height
-/// is not a word either: geometry like that is output corruption, and trusting it puts NaN
-/// into word boxes and on to the page.
+/// is skipped rather than trusted. A row with non-finite numbers, a negative width or height,
+/// or a right or bottom edge that overflows is not a word either: geometry like that is output
+/// corruption, and trusting it puts NaN or infinity into word boxes, on to the page and into
+/// the direction its neighbours are read in.
 fn tsv_row(row: &str) -> Option<TsvRow<'_>> {
     let c: Vec<&str> = row.split('\t').collect();
     if c.len() < 12 {
@@ -180,6 +181,9 @@ fn tsv_row(row: &str) -> Option<TsvRow<'_>> {
     }
     if width < 0.0 || height < 0.0 {
         return None; // a word box has a non-negative size
+    }
+    if !(left + width).is_finite() || !(top + height).is_finite() {
+        return None; // finite numbers whose right or bottom edge is not
     }
     Some(TsvRow { level: c[0], block, par, line, left, top, width, height, conf, text: c[11] })
 }
@@ -679,6 +683,8 @@ mod tests {
             ("inf left", row("inf", "0", "10", "10", "50")),
             ("inf width", row("0", "0", "inf", "10", "50")),
             ("1e39 width overflows to inf", row("0", "0", "1e39", "10", "50")),
+            ("right edge overflows to inf", row("3e38", "0", "3e38", "10", "50")),
+            ("bottom edge overflows to inf", row("0", "3e38", "10", "3e38", "50")),
             ("negative width", row("0", "0", "-10", "10", "50")),
             ("negative height", row("0", "0", "10", "-10", "50")),
         ] {

@@ -1600,6 +1600,19 @@ fn cloud_paths_bulge_outwards_either_way_round() {
     }
 }
 
+/// The cloud is lost only past the coordinate limit: at it, either side of zero, the bumps stay.
+#[test]
+fn a_cloud_is_drawn_up_to_the_coordinate_limit_and_not_past_it() {
+    let limit = appearance::MAX_CLOUD_COORD;
+    let curves = |x: f64| appearance::cloud_path(&[(0.0, 0.0), (x, 0.0), (0.0, 100.0)], 6.0).lines().filter(|l| l.ends_with(" c")).count();
+    for x in [limit, -limit] {
+        assert!(curves(x) > 0, "{x}: no bumps");
+    }
+    for x in [limit.next_up(), -limit.next_up(), f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(curves(x), 0, "{x}: bumps");
+    }
+}
+
 /// Every y coordinate of the curve control points in a cloud path.
 fn cloud_ys(path: &str) -> Vec<f64> {
     path.lines()
@@ -3526,6 +3539,28 @@ fn cloudy_borders_are_drawn_on_squares_circles_polygons_and_text_boxes() {
         built("<< /Type /Annot /Subtype /Polygon /Rect [0 0 100 100] /C [1 0 0] /Vertices [10 10 90 10 90 90 10 90] /BE << /S /C /I 1 >> >>")
             .unwrap();
     assert!(cloudy_polygon.contains(" c\n"));
+    // A cloudy polygon whose finite but absurd vertices (1e300) used to draw 20,000 bumps of
+    // 300-digit numbers each: a ~40 MB appearance stream built on every redraw of a hostile file.
+    for big in [1e300, 1e15, f64::MAX] {
+        let ops = built(&format!(
+            "<< /Type /Annot /Subtype /Polygon /Rect [0 0 300 300] /C [1 0 0] /Vertices [0 0 {big} 0 {big} {big} 0 {big}] /BE << /S /C /I 1 >> >>"
+        ));
+        let ops = ops.unwrap_or_else(|| panic!("{big}: no appearance was built"));
+        assert!(ops.len() < 1_000_000, "{big}: {} bytes of appearance stream", ops.len());
+        let count = |op: &str| ops.lines().filter(|l| l.split(' ').next_back() == Some(op)).count();
+        assert_eq!((count("m"), count("l"), count("c")), (1, 3, 0), "{big}: not the straight outline: {ops}");
+        assert!(ops.lines().any(|l| l == "h"), "{big}: the outline is not closed");
+    }
+    // A circle's outline has up to 20,000 points, so it falls back to the plain four-arc ellipse
+    // instead. The last box is one whose corners add up to more than a double holds.
+    for [lo, hi] in [[0.0, 1e15], [0.0, 1e50], [0.0, 1e150], [0.0, 1e300], [1e308, 1.2e308]] {
+        let ops = built(&format!("<< /Type /Annot /Subtype /Circle /Rect [{lo:.0} {lo:.0} {hi:.0} {hi:.0}] /C [1 0 0] /BE << /S /C /I 1 >> >>"))
+            .unwrap_or_else(|| panic!("{hi}: no appearance was built"));
+        assert!(ops.len() < 1_000_000, "{hi}: {} bytes of appearance stream", ops.len());
+        let count = |op: &str| ops.lines().filter(|l| l.split(' ').next_back() == Some(op)).count();
+        assert_eq!((count("m"), count("l"), count("c")), (1, 0, 4), "{hi}: not the plain ellipse: {ops}");
+        assert!(!ops.contains("inf") && !ops.contains("NaN"), "{hi}: not numbers: {ops}");
+    }
     // A cloudy callout is still left to its own appearance.
     assert!(
         built(&format!("<< {base} /Subtype /FreeText /DA (0 g /Helv 10 Tf) /CL [10 10 100 100] /RD [5 5 5 5] /BE << /S /C /I 1 >> >>")).is_none()

@@ -3,6 +3,7 @@ use super::host::{
 };
 use super::model::{DISPLAY_HIDDEN, DISPLAY_VISIBLE, FieldType, Request};
 use super::{Attribute, Context, JsArray, JsObject, JsResult, JsString, JsValue, NativeFunction, ObjectInitializer, js_string};
+use boa_engine::builtins::proxy::Proxy;
 
 macro_rules! getter {
     ($ctx:expr, $name:expr, |$f:ident, $c:ident| $body:expr) => {{
@@ -100,8 +101,17 @@ fn field_object_new(ctx: &mut Context, name: &str, id: Option<u64>, token: u64) 
         JsArray::from_iter(vals, c).into()
     });
     let indices = getter!(ctx, n, |f, c| {
+        if f.kind == FieldType::ComboBox {
+            // A cleared value may be stored as no strings on load or one empty string in a script.
+            let current = f.value.first().map_or("", String::as_str);
+            let index = f.options.iter().position(|(export, _)| export == current);
+            return Ok(JsValue::from(index.map_or(-1.0, |i| i as f64)));
+        }
         let idx: Vec<JsValue> = f.options.iter().enumerate().filter(|(_, o)| f.value.contains(&o.0)).map(|(i, _)| JsValue::from(i as f64)).collect();
-        if idx.len() == 1 { idx[0].clone() } else { JsArray::from_iter(idx, c).into() }
+        match idx.as_slice() {
+            [one] => one.clone(),
+            _ => JsArray::from_iter(idx, c).into(),
+        }
     });
     let text_color_get = getter!(ctx, n, |f, c| colour(f.text_color.as_deref(), c));
     let text_color_set = {
@@ -531,8 +541,29 @@ pub(crate) fn template_object(ctx: &mut Context, name: &str) -> JsObject {
         .build()
 }
 
+const IGNORED_REUSE: &str = "PdfCraft ignores oXObject when spawning a template and cannot reuse page contents.";
+
+/// Whether the named arguments `o` ask for a contents object to be reused, looked up without
+/// running script code. A plain data `oXObject` asks when it is not null or undefined, as the
+/// positional argument does. A getter or a Proxy on the way (its code could throw or have effects)
+/// cannot be read, so it is reported: the value it would give is unknown.
+fn named_reuse(o: &JsObject) -> bool {
+    let key = JsString::from("oXObject").into();
+    let mut at = Some(o.clone());
+    while let Some(obj) = at {
+        if obj.is::<Proxy>() {
+            return true;
+        }
+        if let Some(p) = obj.borrow().properties().get(&key) {
+            return p.value().is_none_or(|v| !v.is_null() && !v.is_undefined());
+        }
+        at = obj.prototype();
+    }
+    false
+}
+
 /// The request for a page from template `name`, from `spawn`'s arguments starting at `first`:
-/// `(nPage, bRename, bOverlay)` or one object holding them. As in Acrobat, the page is 0 unless
+/// `(nPage, bRename, bOverlay, oXObject)` or one object holding them. As in Acrobat, the page is 0 unless
 /// given, and the fields are renamed and the page laid over unless asked otherwise.
 fn spawn_request(name: String, args: &[JsValue], first: usize, ctx: &mut Context) -> JsResult<Request> {
     let given = arg(args, first);
@@ -555,6 +586,14 @@ fn spawn_request(name: String, args: &[JsValue], first: usize, ctx: &mut Context
         0
     };
     let flag = |v: &JsValue| if v.is_undefined() { true } else { v.to_boolean() };
+    // Neither API can reuse a previous contents object. Avoid evaluating a named getter.
+    let reuse = match named {
+        Some(o) => named_reuse(&o),
+        None => args.get(first.saturating_add(3)).is_some_and(|v| !v.is_null() && !v.is_undefined()),
+    };
+    if reuse {
+        host(ctx)?.borrow_mut().notice(IGNORED_REUSE);
+    }
     Ok(Request::SpawnTemplate { name, page, rename: flag(&rename), overlay: flag(&overlay) })
 }
 
@@ -565,7 +604,7 @@ pub(crate) fn get_template(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     Ok(if exists { template_object(ctx, &name).into() } else { JsValue::null() })
 }
 
-/// `this.spawnPageFromTemplate(cTemplate, nPage, bRename, bOverlay)`: the older way to spawn.
+/// `this.spawnPageFromTemplate(cTemplate, nPage, bRename, bOverlay, oXObject)`: the older way to spawn.
 pub(crate) fn spawn_page_from_template(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     // `({ cTemplate, nPage, bRename, bOverlay })` names its arguments, the template included.
     let (name, first) = match arg(args, 0).as_object().filter(|o| !o.is_array()) {

@@ -19,7 +19,10 @@ fn effect(ctx: &mut Context, e: XfaEffect) -> JsResult<()> {
 
 /// `event.target.exportDataObject(…)`: the document asks to open or save an attached file.
 fn export_data_object(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let (name, open) = data_object(args, ctx)?;
+    let (name, open, ignored) = data_object(args, ctx)?;
+    if ignored {
+        host(ctx)?.borrow_mut().notice(crate::globals::IGNORED_OPTIONS);
+    }
     effect(ctx, XfaEffect::OpenAttachment { name, open })?;
     Ok(JsValue::undefined())
 }
@@ -236,7 +239,7 @@ pub(super) fn install(ctx: &mut Context, event: &XfaEvent, doc: &XfaDoc, current
         ObjectInitializer::new(ctx).function(NativeFunction::from_fn_ptr(export_data_object), js_string!("exportDataObject"), 4).build();
     let event_object = |ctx: &mut Context, target: JsValue| {
         ObjectInitializer::new(ctx)
-            .property(js_string!("name"), s(&event.activity), Attribute::all())
+            .property(js_string!("name"), s(event.script_name()), Attribute::all())
             .property(js_string!("newText"), s(&event.new_text), Attribute::all())
             .property(js_string!("prevText"), s(&event.prev_text), Attribute::all())
             .property(js_string!("fullText"), s(&event.new_text), Attribute::all())

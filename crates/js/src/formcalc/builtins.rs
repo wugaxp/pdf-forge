@@ -1,5 +1,5 @@
 use super::ast::Expr;
-use super::dates::{MAX_DAYS, civil_from_days, days_from_civil, format_date, parse_date};
+use super::dates::{MAX_DAYS, civil_from_days, days_from_civil, format_date, parse_date, parse_iso_date};
 use super::parser::parse;
 use super::value::{Val, fixed, is_numeric_text, parse_num};
 use super::words::{decode_entities, word_num};
@@ -21,7 +21,6 @@ impl Interp<'_> {
 
     fn builtin_inner(&mut self, name: &str, args: &[Expr]) -> R<Val> {
         let lower = name.to_ascii_lowercase();
-        let n = |v: f64| Ok(Val::Num(v));
         if let Some(value) = self.date_builtin(&lower, args)? {
             return Ok(value);
         }
@@ -33,18 +32,26 @@ impl Interp<'_> {
         }
         Ok(match lower.as_str() {
             // ── arithmetic
-            "abs" => return n(self.arg_num(args, 0)?.abs()),
-            "ceil" => return n(self.arg_num(args, 0)?.ceil()),
-            "floor" => return n(self.arg_num(args, 0)?.floor()),
+            // A null argument (an empty field) gives null, so the field showing it stays empty.
+            "abs" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.abs()))),
+            "ceil" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.ceil()))),
+            "floor" => return Ok(self.arg_num_or_null(args, 0)?.map_or(Val::Null, |a| Val::Num(a.floor()))),
             "mod" => {
-                let (a, b) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?);
+                let (a, b) = (self.arg_num_or_null(args, 0)?, self.arg_num_or_null(args, 1)?);
+                let (Some(a), Some(b)) = (a, b) else { return Ok(Val::Null) };
                 if b == 0.0 {
                     return Err("division by zero".into());
                 }
                 Val::Num(a - b * (a / b).trunc())
             }
             "round" => {
-                let a = self.arg_num(args, 0)?;
+                let Some(a) = self.arg_num_or_null(args, 0)? else {
+                    // The places are still evaluated, for what they do.
+                    if args.len() > 1 {
+                        self.arg(args, 1)?;
+                    }
+                    return Ok(Val::Null);
+                };
                 let places = if args.len() > 1 { self.arg_num(args, 1)?.clamp(0.0, 12.0) as i32 } else { 0 };
                 let k = 10f64.powi(places);
                 let scaled = a * k;
@@ -52,7 +59,7 @@ impl Interp<'_> {
             }
             "count" => {
                 // Non-null values and objects: an empty field doesn't count, a subform does.
-                let vals = self.arg_values_keeping(args, true)?;
+                let vals = self.arg_values_keeping(args, true, false)?;
                 let counts = |v: &Val| match v {
                     Val::Node(i) => self.node(*i).is_some_and(|n| !matches!(n.kind, XfaKind::Field | XfaKind::ExclGroup) || !n.value.is_empty()),
                     other => !self.is_null(other),
@@ -60,10 +67,17 @@ impl Interp<'_> {
                 Val::Num(vals.iter().filter(|v| counts(v)).count() as f64)
             }
             "sum" | "avg" | "max" | "min" => {
+                // Nulls are left out; with nothing left the result is null, not 0.
                 let vals = self.arg_values(args)?;
                 let nums: Vec<f64> = vals.iter().map(|v| self.to_num(v)).collect();
                 match lower.as_str() {
-                    "sum" => Val::Num(nums.iter().sum()),
+                    "sum" => {
+                        if nums.is_empty() {
+                            Val::Null
+                        } else {
+                            Val::Num(nums.iter().sum())
+                        }
+                    }
                     "avg" => {
                         if nums.is_empty() {
                             Val::Null
@@ -119,55 +133,70 @@ impl Interp<'_> {
             }
             // ── strings
             "at" => {
-                let (s, sub) = (self.arg_str(args, 0)?, self.arg_str(args, 1)?);
-                Val::Num(if sub.is_empty() { 0.0 } else { s.find(&sub).map_or(0.0, |b| s[..b].chars().count() as f64 + 1.0) })
+                let (s, sub) = (self.arg_str_or_null(args, 0)?, self.arg_str_or_null(args, 1)?);
+                let (Some(s), Some(sub)) = (s, sub) else { return Ok(Val::Null) };
+                Val::Num(s.find(&sub).map_or(0.0, |b| s[..b].chars().count() as f64 + 1.0))
             }
             "concat" => {
                 let mut out = String::new();
+                let mut any_value = false;
                 for i in 0..args.len() {
-                    out.push_str(&self.arg_str(args, i)?);
-                    if out.len() > MAX_STRING {
-                        return Err(STRING_TOO_LONG.into());
+                    if let Some(s) = self.arg_str_or_null(args, i)? {
+                        any_value = true;
+                        out.push_str(&s);
+                        if out.len() > MAX_STRING {
+                            return Err(STRING_TOO_LONG.into());
+                        }
                     }
                 }
-                Val::Str(out)
+                if any_value { Val::Str(out) } else { Val::Null }
             }
             "left" => {
-                let (s, k) = (self.arg_str(args, 0)?, self.arg_num(args, 1)?.max(0.0) as usize);
-                Val::Str(s.chars().take(k).collect())
+                let (s, k) = (self.arg_str_or_null(args, 0)?, self.arg_num_or_null(args, 1)?);
+                let (Some(s), Some(k)) = (s, k) else { return Ok(Val::Null) };
+                Val::Str(s.chars().take(k.max(0.0) as usize).collect())
             }
             "right" => {
-                let (s, k) = (self.arg_str(args, 0)?, self.arg_num(args, 1)?.max(0.0) as usize);
+                let (s, k) = (self.arg_str_or_null(args, 0)?, self.arg_num_or_null(args, 1)?);
+                let (Some(s), Some(k)) = (s, k) else { return Ok(Val::Null) };
                 let len = s.chars().count();
-                Val::Str(s.chars().skip(len.saturating_sub(k)).collect())
+                Val::Str(s.chars().skip(len.saturating_sub(k.max(0.0) as usize)).collect())
             }
-            "len" => Val::Num(self.arg_str(args, 0)?.chars().count() as f64),
-            "lower" => Val::Str(self.arg_str(args, 0)?.to_lowercase()),
-            "upper" => Val::Str(self.arg_str(args, 0)?.to_uppercase()),
-            "ltrim" => Val::Str(self.arg_str(args, 0)?.trim_start().to_string()),
-            "rtrim" => Val::Str(self.arg_str(args, 0)?.trim_end().to_string()),
+            "len" => self.arg_str_or_null(args, 0)?.map_or(Val::Null, |s| Val::Num(s.chars().count() as f64)),
+            "lower" => self.arg_str_or_null(args, 0)?.map_or(Val::Null, |s| Val::Str(s.to_lowercase())),
+            "upper" => self.arg_str_or_null(args, 0)?.map_or(Val::Null, |s| Val::Str(s.to_uppercase())),
+            "ltrim" => self.arg_str_or_null(args, 0)?.map_or(Val::Null, |s| Val::Str(s.trim_start().to_string())),
+            "rtrim" => self.arg_str_or_null(args, 0)?.map_or(Val::Null, |s| Val::Str(s.trim_end().to_string())),
             "space" => {
-                let k = self.arg_num(args, 0)?.clamp(0.0, MAX_STRING as f64) as usize;
+                let Some(k) = self.arg_num_or_null(args, 0)? else { return Ok(Val::Null) };
+                let k = k.clamp(0.0, MAX_STRING as f64) as usize;
                 Val::Str(" ".repeat(k))
             }
             "str" => {
-                let v = self.arg_num(args, 0)?;
+                let v = self.arg_num_or_null(args, 0)?;
                 let width = if args.len() > 1 { self.arg_num(args, 1)?.clamp(0.0, 1000.0) as usize } else { 10 };
                 let prec = if args.len() > 2 { self.arg_num(args, 2)?.clamp(0.0, 20.0) as usize } else { 0 };
+                let Some(v) = v else { return Ok(Val::Null) };
                 let text = fixed(v, prec);
                 Val::Str(if text.len() > width { "*".repeat(width) } else { format!("{text:>width$}") })
             }
             "substr" => {
-                let s = self.arg_str(args, 0)?;
-                let start = self.arg_num(args, 1)?.max(1.0) as usize;
-                let len = self.arg_num(args, 2)?.max(0.0) as usize;
+                let s = self.arg_str_or_null(args, 0)?;
+                let start = self.arg_num_or_null(args, 1)?;
+                let len = self.arg_num_or_null(args, 2)?;
+                let (Some(s), Some(start), Some(len)) = (s, start, len) else { return Ok(Val::Null) };
+                let start = start.max(1.0) as usize;
+                let len = len.max(0.0) as usize;
                 Val::Str(s.chars().skip(start - 1).take(len).collect())
             }
             "stuff" => {
-                let s = self.arg_str(args, 0)?;
-                let start = self.arg_num(args, 1)?.max(1.0) as usize;
-                let del = self.arg_num(args, 2)?.max(0.0) as usize;
+                let s = self.arg_str_or_null(args, 0)?;
+                let start = self.arg_num_or_null(args, 1)?;
+                let del = self.arg_num_or_null(args, 2)?;
                 let ins = if args.len() > 3 { self.arg_str(args, 3)? } else { String::new() };
+                let (Some(s), Some(start), Some(del)) = (s, start, del) else { return Ok(Val::Null) };
+                let start = start.max(1.0) as usize;
+                let del = del.max(0.0) as usize;
                 let chars: Vec<char> = s.chars().collect();
                 let a = start.saturating_sub(1).min(chars.len());
                 let b = a.saturating_add(del).min(chars.len());
@@ -178,8 +207,9 @@ impl Interp<'_> {
                 Val::Str(out)
             }
             "replace" => {
-                let (s, old) = (self.arg_str(args, 0)?, self.arg_str(args, 1)?);
+                let (s, old) = (self.arg_str_or_null(args, 0)?, self.arg_str_or_null(args, 1)?);
                 let new = if args.len() > 2 { self.arg_str(args, 2)? } else { String::new() };
+                let (Some(s), Some(old)) = (s, old) else { return Ok(Val::Null) };
                 if old.is_empty() {
                     return Ok(Val::Str(s));
                 }
@@ -298,6 +328,26 @@ impl Interp<'_> {
     }
 
     fn date_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
+        // The conversion functions have a required input, with optional picture and locale
+        // arguments. Omission selects defaults; an explicitly supplied null stays null. Read
+        // each supported argument exactly once, in order, even if an earlier one was null.
+        let (required, maximum) = match lower {
+            "date" | "time" => (0, 0),
+            "isodate2num" | "isotime2num" => (1, 1),
+            "date2num" | "num2date" | "time2num" | "num2time" | "num2gmtime" => (1, 3),
+            "datefmt" | "localdatefmt" | "timefmt" | "localtimefmt" => (0, 2),
+            _ => return Ok(None),
+        };
+        let mut values = Vec::with_capacity(maximum);
+        for i in 0..args.len().min(maximum).max(required) {
+            values.push(self.arg(args, i)?);
+        }
+        // DateFmt's Returns rule refers only to mandatory arguments, of which it has none.
+        if lower != "datefmt" && values.iter().any(|v| self.is_null(v)) {
+            return Ok(Some(Val::Null));
+        }
+        let string = |i| values.get(i).map(|v| self.to_str(v));
+        let number = |i| values.get(i).map_or(0.0, |v| self.to_num(v));
         let value = match lower {
             "date" => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -322,14 +372,19 @@ impl Interp<'_> {
                 }
             }
             "date2num" | "isodate2num" => {
-                let s = self.arg_str(args, 0)?;
-                let pic = if lower == "isodate2num" || args.len() < 2 { "YYYY-MM-DD".to_string() } else { self.arg_str(args, 1)? };
-                let parsed = parse_date(&s, &pic).or_else(|| parse_date(&s, "YYYYMMDD")).or_else(|| parse_date(&s, "YYYY-MM-DD"));
+                let s = string(0).unwrap_or_default();
+                let parsed = if lower == "isodate2num" {
+                    // Picture parsing accepts a matching prefix and would skip the ISO time check.
+                    parse_iso_date(&s)
+                } else {
+                    let pic = string(1).unwrap_or_else(|| "YYYY-MM-DD".into());
+                    parse_date(&s, &pic).or_else(|| parse_date(&s, "YYYYMMDD")).or_else(|| parse_date(&s, "YYYY-MM-DD"))
+                };
                 parsed.map_or(Val::Num(0.0), |(y, m, d)| Val::Num(days_from_civil(y, m, d) as f64))
             }
             "num2date" => {
-                let days = self.arg_num(args, 0)?;
-                let pic = if args.len() > 1 { self.arg_str(args, 1)? } else { "MMM D, YYYY".into() };
+                let days = number(0);
+                let pic = string(1).unwrap_or_else(|| "MMM D, YYYY".into());
                 if !days.is_finite() || days.abs() >= MAX_DAYS {
                     return Ok(Some(Val::Null));
                 }
@@ -337,7 +392,7 @@ impl Interp<'_> {
                 Val::Str(format_date(y, m, d, &pic))
             }
             "datefmt" | "localdatefmt" => {
-                let style = if args.is_empty() { 0.0 } else { self.arg_num(args, 0)? };
+                let style = number(0);
                 Val::Str(
                     match style as i32 {
                         1 => "M/D/YY",
@@ -351,7 +406,7 @@ impl Interp<'_> {
             }
             "timefmt" | "localtimefmt" => Val::Str("HH:MM:SS".into()),
             "num2time" | "num2gmtime" => {
-                let ms = self.arg_num(args, 0)?;
+                let ms = number(0);
                 if !ms.is_finite() || ms < 0.0 {
                     return Ok(Some(Val::Null));
                 }
@@ -359,7 +414,7 @@ impl Interp<'_> {
                 Val::Str(format!("{:02}:{:02}:{:02}", (s / 3600) % 24, (s / 60) % 60, s % 60))
             }
             "time2num" | "isotime2num" => {
-                let s = self.arg_str(args, 0)?;
+                let s = string(0).unwrap_or_default();
                 // ISO 8601 allows a leading "T", a trailing "Z" and fractional seconds.
                 let t = s.trim();
                 let t = t.strip_prefix(['T', 't']).unwrap_or(t);
@@ -376,57 +431,70 @@ impl Interp<'_> {
         Ok(Some(value))
     }
 
+    /// Evaluate every required argument in order, even after a null is encountered, so later
+    /// arguments still have their side effects. An incomplete set cannot produce a number.
+    fn required_numbers<const N: usize>(&mut self, args: &[Expr]) -> R<Option<[f64; N]>> {
+        let mut values = [0.0; N];
+        let mut complete = true;
+        for (i, value) in values.iter_mut().enumerate() {
+            match self.arg_num_or_null(args, i)? {
+                Some(n) => *value = n,
+                None => complete = false,
+            }
+        }
+        Ok(complete.then_some(values))
+    }
+
     fn financial_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
         let value = match lower {
             "fv" => {
-                let (p, r, k) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([p, r, k]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 Val::Num(if r == 0.0 { p * k } else { p * (((1.0 + r).powf(k) - 1.0) / r) })
             }
             "pv" => {
-                let (p, r, k) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([p, r, k]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 Val::Num(if r == 0.0 { p * k } else { p * ((1.0 - (1.0 + r).powf(-k)) / r) })
             }
             "pmt" => {
-                let (pv, r, k) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([pv, r, k]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 if k <= 0.0 {
                     return Err("Pmt needs a positive number of periods".into());
                 }
                 Val::Num(if r == 0.0 { pv / k } else { pv * r / (1.0 - (1.0 + r).powf(-k)) })
             }
             "term" => {
-                let (p, r, fv) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([p, r, fv]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 if p <= 0.0 || r <= 0.0 || fv <= 0.0 {
                     return Err("Term needs positive arguments".into());
                 }
                 Val::Num(((fv * r / p) + 1.0).ln() / (1.0 + r).ln())
             }
             "cterm" => {
-                let (r, fv, pv) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([r, fv, pv]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 if r <= 0.0 || fv <= 0.0 || pv <= 0.0 {
                     return Err("CTerm needs positive arguments".into());
                 }
                 Val::Num((fv / pv).ln() / (1.0 + r).ln())
             }
             "rate" => {
-                let (fv, pv, k) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([fv, pv, k]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 if fv <= 0.0 || pv <= 0.0 || k <= 0.0 {
                     return Err("Rate needs positive arguments".into());
                 }
                 Val::Num((fv / pv).powf(1.0 / k) - 1.0)
             }
             "npv" => {
-                let r = self.arg_num(args, 0)?;
-                let flows = self.arg_values(args.get(1..).unwrap_or_default())?;
+                let r = self.arg_num_or_null(args, 0)?;
+                let flows = self.arg_values_keeping(args.get(1..).unwrap_or_default(), false, true)?;
+                let Some(r) = r else { return Ok(Some(Val::Null)) };
+                if flows.is_empty() || flows.iter().any(|v| self.is_null(v)) {
+                    return Ok(Some(Val::Null));
+                }
                 Val::Num(flows.iter().enumerate().map(|(i, v)| self.to_num(v) / (1.0 + r).powi(i as i32 + 1)).sum())
             }
             "ipmt" | "ppmt" => {
-                let (pv, r, pmt, first, count) = (
-                    self.arg_num(args, 0)?,
-                    self.arg_num(args, 1)?,
-                    self.arg_num(args, 2)?,
-                    self.arg_num(args, 3)?.max(1.0),
-                    self.arg_num(args, 4)?.max(1.0),
-                );
+                let Some([pv, r, pmt, first, count]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
+                let (first, count) = (first.max(1.0), count.max(1.0));
                 let (mut balance, mut interest, mut principal) = (pv, 0.0, 0.0);
                 for period in 1..=((first + count - 1.0).min(10_000.0) as u32) {
                     self.step()?;
@@ -444,7 +512,7 @@ impl Interp<'_> {
                 Val::Num(if lower == "ipmt" { interest } else { principal })
             }
             "apr" => {
-                let (principal, payment, periods) = (self.arg_num(args, 0)?, self.arg_num(args, 1)?, self.arg_num(args, 2)?);
+                let Some([principal, payment, periods]) = self.required_numbers(args)? else { return Ok(Some(Val::Null)) };
                 if principal <= 0.0 || payment <= 0.0 || periods <= 0.0 {
                     return Err("Apr needs positive arguments".into());
                 }
