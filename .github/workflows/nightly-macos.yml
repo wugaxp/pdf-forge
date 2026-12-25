@@ -1,12 +1,9 @@
 name: Nightly macOS
 
-# The workspace's tests on macOS, each night and on demand. Pull requests and main run Linux and
-# Windows only (ci.yml): the org's 5 macOS runners are kept for release builds, and release.yml
-# builds and signs the macOS app without running the tests. This one leg a night finds a
-# macOS-only failure within a day, not at release time or from a user.
+# The workspace's tests on macOS, on demand. Pull requests and main run Linux and Windows only
+# (ci.yml): the org's 5 macOS runners are kept for release builds, and release.yml builds and
+# signs the macOS app without running the tests. The personal fork keeps this manual only.
 on:
-  schedule:
-    - cron: "41 2 * * *"
   workflow_dispatch:
 
 # The token is only used to check out the code: no job writes to the repository.

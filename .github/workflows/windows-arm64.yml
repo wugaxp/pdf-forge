@@ -3,11 +3,9 @@
 # run the test suite natively on ARM64.
 name: Windows ARM64
 
-# Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships), and on PRs that change the Windows packaging itself.
+# On demand and on PRs that change the Windows packaging itself. The personal fork does not run
+# the upstream nightly schedule.
 on:
-  schedule:
-    - cron: "43 5 * * *"
   push:
     branches: [release]
   pull_request:
@@ -26,8 +24,9 @@ permissions:
 jobs:
   windows-arm64:
     # SHA-pinned: a personal fork does not track craft-common-actions' moving `main`; bump this
-    # ref deliberately after reading the shared workflow's changes.
-    uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@be6bbf3ca5a5de466786908b3986163da7c05314
+    # ref deliberately after reading the shared workflow's changes. This revision declares
+    # install-relative-path and install-scope.
+    uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@ba64bd016780c46d7f17fdc0538b19d5e443f6ab
     with:
       app-name: pdfcraft
       app-dir: PdfCraft
